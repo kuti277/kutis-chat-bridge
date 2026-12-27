@@ -1,0 +1,42 @@
+import { DatabaseSync } from 'node:sqlite';
+
+export function openDb(file) {
+  const db = new DatabaseSync(file);
+  db.exec(`
+    PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
+    CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS links(wa TEXT PRIMARY KEY, space TEXT UNIQUE, name TEXT, is_group INTEGER DEFAULT 0, on_ INTEGER DEFAULT 1,
+      cursor TEXT, as_bot INTEGER DEFAULT 0, gen INTEGER DEFAULT 0, uri TEXT, last_at INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS map(chat_name TEXT, wa TEXT, wa_id TEXT, from_me INTEGER, author TEXT, snippet TEXT, thread TEXT, as_bot INTEGER DEFAULT 0, at INTEGER,
+      PRIMARY KEY(chat_name, wa_id));
+    CREATE INDEX IF NOT EXISTS map_wa ON map(wa, wa_id);
+    CREATE INDEX IF NOT EXISTS map_thread ON map(thread);
+    CREATE TABLE IF NOT EXISTS sent(wa_id TEXT PRIMARY KEY, at INTEGER);
+    CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, dir TEXT, wa TEXT, key TEXT UNIQUE, payload TEXT, tries INTEGER DEFAULT 0, next_at INTEGER DEFAULT 0, at INTEGER, done INTEGER DEFAULT 0, error TEXT);
+    CREATE INDEX IF NOT EXISTS jobs_open ON jobs(done, dir, wa, id);
+    CREATE TABLE IF NOT EXISTS alias(id TEXT PRIMARY KEY, wa TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY, name TEXT NOT NULL, saved INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at INTEGER, level TEXT, what TEXT, detail TEXT);
+  `);
+  const cache = new Map();
+  const q = (sql) => cache.get(sql) || (cache.set(sql, db.prepare(sql)), cache.get(sql));
+  const one = (sql, ...a) => q(sql).get(...a);
+  const all = (sql, ...a) => q(sql).all(...a);
+  const run = (sql, ...a) => q(sql).run(...a);
+  const DAY = 86_400_000;
+  return {
+    one, all, run, close: () => db.close(),
+    get: (key, fallback) => { const r = one('SELECT value FROM kv WHERE key=?', key); return r ? JSON.parse(r.value) : fallback; },
+    set: (key, value) => run('INSERT INTO kv VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, JSON.stringify(value)),
+    del: (key) => run('DELETE FROM kv WHERE key=?', key),
+    tx(fn) { db.exec('BEGIN IMMEDIATE'); try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; } },
+    log(level, what, detail = '') { run('INSERT INTO log(at,level,what,detail) VALUES(?,?,?,?)', Date.now(), level, what, String(detail).slice(0, 600)); },
+    cleanup() {
+      const now = Date.now();
+      run('DELETE FROM jobs WHERE done=1 AND at<?', now - 14 * DAY);
+      run('DELETE FROM sent WHERE at<?', now - 14 * DAY);
+      run('DELETE FROM map WHERE at<?', now - 90 * DAY);
+      run('DELETE FROM log WHERE at<?', now - 30 * DAY);
+    },
+  };
+}

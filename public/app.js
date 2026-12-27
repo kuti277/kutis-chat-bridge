@@ -1,0 +1,138 @@
+const $ = (s) => document.querySelector(s), main = $('#main');
+function el(tag, props = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) { if (v == null || v === false) continue; if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else if (k in n && k !== 'list') n[k] = v; else n.setAttribute(k, v); }
+  n.append(...kids.flat().filter((x) => x != null && x !== false)); return n;
+}
+let toastTimer;
+function toast(text, isBad) { const t = $('#toast'); t.textContent = text; t.className = isBad ? 'bad' : ''; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, isBad ? 9000 : 3500); }
+async function api(path, body) {
+  let r; try { r = await fetch(`/api/${path}`, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); } catch { throw new Error('הגשר לא פועל. צריך להפעיל אותו שוב במחשב.'); }
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== 'login') { login(); throw new Error('צריך להיכנס'); }
+  if (!r.ok) throw new Error(j.error || 'שגיאה'); return j;
+}
+const act = (fn) => async (e) => { const b = e?.currentTarget; if (b?.tagName === 'BUTTON') b.disabled = true; try { await fn(e); } catch (x) { toast(x.message, true); } finally { if (b?.tagName === 'BUTTON') b.disabled = false; } };
+const btn = (label, fn, cls = '') => el('button', { className: `btn ${cls}`, type: 'button', onclick: act(fn) }, label);
+const link = (href, text) => el('a', { href, target: '_blank', rel: 'noopener' }, text);
+const when = (ms) => (ms ? new Date(ms).toLocaleString('he-IL', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
+const flip = (checked, label, fn) => { const i = el('input', { type: 'checkbox', checked, onchange: async () => { try { await fn(i.checked); } catch (e) { i.checked = !i.checked; toast(e.message, true); } } }); i.setAttribute('aria-label', label); return el('label', { className: 'switch' }, i, el('i')); };
+async function pickFile(input) { const f = input.files[0]; if (!f) throw new Error('צריך לבחור קובץ'); if (f.size > 100000) throw new Error('הקובץ גדול מדי'); return f.text(); }
+
+let state, view = 'home', drawn = '';
+const VIEWS = { home: 'חיבור', chats: 'שיחות', settings: 'הגדרות', log: 'יומן' };
+
+function chrome() {
+  $('#nav').replaceChildren(...Object.entries(VIEWS).map(([k, t]) => el('button', { className: k === view ? 'on' : '', onclick: () => { view = k; drawn = ''; chrome(); draw(); } }, t)));
+  const m = $('#master'); m.hidden = !state?.google.connected; if (m.hidden) return;
+  const i = m.querySelector('input'); i.checked = state.settings.active; m.querySelector('span').textContent = state.settings.active ? 'הסנכרון פועל' : 'הסנכרון כבוי';
+  i.onchange = act(async () => { state.settings = await api('settings', { active: i.checked }); chrome(); });
+}
+
+/* ---------- connections ---------- */
+function waCard() {
+  const w = state.wa, tag = { open: ['ok', 'מחובר'], qr: ['', 'ממתין לסריקה'], connecting: ['', 'מתחבר…'], off: ['', 'לא מחובר'] }[w.state];
+  const out = [el('div', { className: 'cardhead' }, el('h2', {}, 'וואטסאפ'), el('span', { className: `tag ${tag[0]}` }, tag[1]))];
+  if (w.detail) out.push(el('p', { className: 'note' }, w.detail));
+  if (w.state === 'open') out.push(el('p', {}, 'מספר: ', el('bdi', { dir: 'ltr' }, `+${w.me}`)), el('div', { className: 'row' }, btn('ניתוק', async () => { if (confirm('לנתק את הוואטסאפ מהגשר? כדי לחזור צריך לסרוק שוב.')) { await api('wa/logout', {}); await refresh(true); } })));
+  else if (w.state === 'qr') out.push(el('p', {}, 'בטלפון: הגדרות, מכשירים מקושרים, קישור מכשיר.'), el('img', { className: 'qr', src: w.qr, alt: 'קוד לסריקה' }));
+  else if (w.state === 'off') out.push(el('p', {}, 'מחברים את המספר בסריקה, כמו וואטסאפ ווב.'), el('div', { className: 'row' }, btn('הצגת קוד לסריקה', async () => { await api('wa/connect', {}); await refresh(true); }, 'primary')), el('p', { className: 'hint' }, 'זה חיבור לא רשמי של וואטסאפ. בשימוש חריג וואטסאפ יכולה לחסום מספר.'));
+  return el('section', { className: 'card' }, out);
+}
+function googleCard() {
+  const g = state.google, ok = g.connected && !g.expired;
+  const out = [el('div', { className: 'cardhead' }, el('h2', {}, "גוגל צ'אט"), el('span', { className: `tag ${ok ? 'ok' : g.expired ? 'bad' : ''}` }, ok ? 'מחובר' : g.expired ? 'צריך להתחבר שוב' : 'לא מחובר'))];
+  if (g.detail) out.push(el('p', { className: 'note' }, g.detail));
+  const signIn = async () => { const { url } = await api('google/start', {}); if (state.local) location.href = url; else { window.open(url, '_blank', 'noopener'); $('#paste').hidden = false; } };
+  const paste = el('div', { id: 'paste', hidden: true }, el('p', {}, 'אחרי האישור בגוגל ייפתח דף שלא נטען. מעתיקים את הכתובת שלו ומדביקים כאן:'), el('div', { className: 'row' }, el('input', { id: 'back', dir: 'ltr', className: 'grow', 'aria-label': 'הכתובת מגוגל', placeholder: 'http://127.0.0.1:4720/?state=…' }), btn('סיום', async () => { await api('google/finish', { url: $('#back').value }); toast('גוגל מחובר'); await refresh(true); }, 'primary')));
+  if (ok) out.push(el('p', {}, 'חשבון: ', el('bdi', { dir: 'ltr' }, g.account.email)), el('div', { className: 'row' }, btn('ניתוק', async () => { if (confirm('לנתק את גוגל מהגשר?')) { await api('google/disconnect', {}); await refresh(true); } })));
+  else if (g.client) out.push(el('p', {}, 'קובץ החיבור נשמר. נשאר להיכנס עם חשבון ה-Workspace ולסמן את כל ההרשאות.'), el('div', { className: 'row' }, btn('התחברות לגוגל', signIn, 'primary'), btn('החלפת קובץ', () => { $('#steps').hidden = false; })), paste);
+  if (!ok) out.push(steps(!!g.client));
+  return el('section', { className: 'card' }, out);
+}
+function steps(hidden) {
+  const file = el('input', { type: 'file', accept: '.json,application/json', 'aria-label': 'קובץ החיבור מגוגל' });
+  return el('div', { id: 'steps', hidden },
+    el('p', {}, 'פעם אחת בלבד, עם חשבון Workspace:'),
+    el('ol', {},
+      el('li', {}, link('https://console.cloud.google.com/projectcreate', 'פותחים פרויקט חדש בגוגל')),
+      el('li', {}, link('https://console.cloud.google.com/apis/library/chat.googleapis.com', "מפעילים את Google Chat API"), ' בלחיצה על Enable'),
+      el('li', {}, link('https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat', 'ממלאים את Configuration'), ': שם, תיאור וכתובת תמונה, למשל ', el('code', { dir: 'ltr' }, 'https://developers.google.com/static/workspace/chat/images/quickstart-app-avatar.png'), '. מכבים את Interactive features ושומרים.'),
+      el('li', {}, link('https://console.cloud.google.com/auth/overview', 'מגדירים את מסך ההרשאה'), ' ובוחרים Internal'),
+      el('li', {}, link('https://console.cloud.google.com/auth/clients/create', 'יוצרים לקוח'), ' מסוג Desktop app ולוחצים Download JSON'),
+      el('li', {}, 'מעלים כאן את הקובץ:', el('div', { className: 'row' }, file, btn('שמירה', async () => { await api('google/client', { text: await pickFile(file) }); toast('הקובץ נשמר'); await refresh(true); }, 'primary')))));
+}
+function home() {
+  const s = state;
+  return [
+    el('h1', {}, "וואטסאפ וגוגל צ'אט, הודעה מול הודעה"),
+    el('p', { className: 'lead' }, "כל שיחה וקבוצה בוואטסאפ מקבלת מרחב משלה בצ'אט כשמגיעה בה הודעה חדשה. מה שכותבים במרחב נשלח לוואטסאפ, עם שם הכותב."),
+    s.problem && el('div', { className: 'alert' }, s.problem),
+    el('div', { className: 'pair' }, waCard(), googleCard()),
+    el('section', { className: 'card counts' }, el('div', {}, el('b', {}, String(s.today.wa2gc || 0)), el('span', {}, "עברו היום לצ'אט")), el('div', {}, el('b', {}, String(s.today.gc2wa || 0)), el('span', {}, 'עברו היום לוואטסאפ')), el('div', {}, el('b', {}, String(s.waiting)), el('span', {}, 'ממתינות')), el('div', {}, el('b', {}, String(s.chats)), el('span', {}, 'מרחבים פתוחים'))),
+  ];
+}
+
+/* ---------- chats ---------- */
+async function chats() {
+  const list = await api('chats'), box = el('section', { className: 'card list' });
+  const phone = el('input', { dir: 'ltr', type: 'tel', placeholder: '050-0000000', 'aria-label': 'מספר טלפון' }), name = el('input', { placeholder: 'שם (לא חובה)', 'aria-label': 'שם' }), groups = el('select', { 'aria-label': 'קבוצה' }, el('option', { value: '' }, 'בחירת קבוצה'));
+  const opened = async (b) => { const r = await api('chats/open', b); toast(`נפתח מרחב: ${r.name}`); drawn = ''; draw(); };
+  const search = el('input', { type: 'search', placeholder: 'חיפוש שיחה', 'aria-label': 'חיפוש שיחה', oninput: () => fill() });
+  const fill = () => {
+    const shown = list.filter((c) => c.name.includes(search.value.trim()));
+    box.replaceChildren(...(shown.length ? shown.map((c) => el('div', { className: 'item' },
+      el('div', {}, el('b', {}, c.name), el('span', { className: 'hint' }, [c.is_group ? 'קבוצה' : 'שיחה פרטית', when(c.last_at), c.waiting && `${c.waiting} ממתינות`].filter(Boolean).join(' · '))),
+      c.uri && el('a', { className: 'btn small', href: c.uri, target: '_blank', rel: 'noopener' }, "פתיחה בצ'אט"),
+      flip(!!c.on_, `סנכרון ${c.name}`, (on) => api('chats/toggle', { wa: c.wa, on })))) : [el('p', { className: 'empty' }, list.length ? 'אין שיחה בשם הזה' : 'עוד אין שיחות. הן מופיעות כאן כשמגיעה הודעה חדשה.')]));
+  };
+  fill();
+  if (state.wa.state === 'open') api('groups').then((g) => groups.append(...g.map((x) => el('option', { value: x.id }, `${x.name} (${x.size})`)))).catch((e) => toast(e.message, true));
+  return [el('h1', {}, 'שיחות'), el('p', { className: 'lead' }, 'כיבוי שיחה עוצר אותה בשני הכיוונים. מה שנכתב בזמן שהיא כבויה לא יעבור אחר כך.'),
+    el('section', { className: 'card' }, el('h2', {}, 'פתיחת מרחב בלי לחכות להודעה'),
+      el('div', { className: 'row' }, el('div', { className: 'grow' }, phone), el('div', { className: 'grow' }, name), btn('פתיחה', () => opened({ phone: phone.value, name: name.value }), 'primary')),
+      el('div', { className: 'row' }, el('div', { className: 'grow' }, groups), btn('פתיחה', () => { if (!groups.value) throw new Error('צריך לבחור קבוצה'); return opened({ group: groups.value }); }, 'primary'))),
+    list.length > 8 && el('div', { className: 'field' }, search), box];
+}
+
+/* ---------- settings ---------- */
+function settings() {
+  const s = state.settings, g = state.google;
+  const save = async (b, say) => { state.settings = await api('settings', b); if (say) toast('נשמר'); };
+  const line = (key, title, hint) => el('div', { className: 'setting' }, el('div', {}, el('b', {}, title), el('span', { className: 'hint' }, hint)), flip(s[key], title, (v) => save({ [key]: v })));
+  const my = el('input', { value: s.myName, id: 'my' }), mem = el('textarea', { value: s.members.join('\n'), rows: 3, dir: 'ltr', id: 'mem' }), robot = el('input', { type: 'file', accept: '.json,application/json', 'aria-label': 'מפתח האפליקציה' });
+  return [el('h1', {}, 'הגדרות'),
+    el('section', { className: 'card' }, line('groups', 'קבוצות', 'להעביר הודעות מקבוצות'), line('privateChats', 'שיחות פרטיות', 'להעביר גם שיחות של אדם מול אדם'), line('namesInPrivate', 'שם הכותב גם בשיחה פרטית', 'כבוי: אנשים שכותבים איתך בפרטי יקבלו את ההודעה בלי השם שלך מעליה')),
+    el('section', { className: 'card' },
+      el('label', { className: 'field', htmlFor: 'my' }, el('b', {}, 'השם שלי'), el('span', { className: 'hint' }, 'מופיע מעל הודעות שכתבת. ריק: השם מוואטסאפ או מגוגל.'), my),
+      el('label', { className: 'field', htmlFor: 'mem' }, el('b', {}, 'מי עוד יהיה בכל מרחב'), el('span', { className: 'hint' }, 'כתובת בכל שורה, גם ‎@gmail.com. הם יראו את כל השיחות ויוכלו לענות בשם המספר שלך. חל על מרחבים שייפתחו מעכשיו.'), mem),
+      btn('שמירה', () => save({ myName: my.value, members: mem.value }, true), 'primary')),
+    el('section', { className: 'card' }, el('div', { className: 'cardhead' }, el('h2', {}, 'התראות לחשבון המחובר עצמו'), g.robot && el('span', { className: 'tag ok' }, 'פעיל')),
+      el('p', {}, "גוגל לא מתריעה על הודעות שהחשבון שלך שולח, והגשר כותב בשמו. מי שמקבל את ההודעות בחשבון אחר יקבל התראות כרגיל. כדי לקבל התראות גם בחשבון המחובר, מעלים מפתח JSON של Service account מאותו פרויקט, וההודעות יגיעו מהאפליקציה."),
+      el('p', { className: 'hint' }, 'חל על מרחבים חדשים שאין בהם משתתפים מחוץ לארגון.'),
+      el('div', { className: 'row' }, robot, btn('העלאת מפתח', async () => { await api('google/robot', { text: await pickFile(robot) }); toast('המפתח נשמר'); await refresh(true); }), g.robot && btn('הסרה', async () => { await api('google/robot', { text: '' }); await refresh(true); })))];
+}
+async function log() {
+  const l = await api('log');
+  return [el('h1', {}, 'יומן'), el('section', { className: 'card log' }, l.length ? l.map((x) => el('div', { className: x.level }, el('time', {}, when(x.at)), el('b', {}, x.what), el('span', {}, x.detail))) : el('p', { className: 'empty' }, 'אין רישומים'))];
+}
+
+function login() {
+  state = null; chrome(); $('#nav').replaceChildren(); drawn = 'login';
+  const p = el('input', { type: 'password', autocomplete: 'current-password', id: 'pw' });
+  main.replaceChildren(el('form', { className: 'card login', onsubmit: async (e) => { e.preventDefault(); try { await api('login', { password: p.value }); drawn = ''; await refresh(true); } catch (x) { toast(x.message, true); } } }, el('label', { className: 'field', htmlFor: 'pw' }, el('b', {}, 'סיסמת הניהול'), p), el('button', { className: 'btn primary' }, 'כניסה')));
+  p.focus();
+}
+async function draw() {
+  const v = view, kids = await { home, chats, settings, log }[v]();
+  if (v === view && state) main.replaceChildren(...kids.filter(Boolean));
+}
+async function refresh(force) {
+  const next = await api('state'), sig = JSON.stringify([next.wa, next.google, next.problem, next.waiting, next.today, next.chats, view]);
+  const first = !state; state = next; if (first || force) chrome();
+  const typing = main.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+  if (force || (view === 'home' && sig !== drawn && !typing && $('#paste')?.hidden !== false)) { drawn = sig; await draw(); }
+}
+const err = new URLSearchParams(location.search).get('error'); if (err) { toast(err, true); history.replaceState(null, '', '/'); }
+refresh(true).catch((e) => { if (state !== null) toast(e.message, true); });
+setInterval(() => { if (state && !document.hidden) refresh().catch(() => {}); }, 2500);

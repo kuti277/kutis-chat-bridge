@@ -1,0 +1,74 @@
+import { EventEmitter } from 'node:events';
+
+/** A stand-in for Google's token and Chat endpoints that enforces the documented rules the bridge depends on. */
+export function fakeGoogle() {
+  const g = { spaces: [], messages: [], media: new Map(), calls: [], fail: null, noExternal: false, clock: Date.parse('2030-01-01T00:00:00Z'), n: 0 };
+  const time = () => new Date((g.clock += 1000)).toISOString();
+  const reply = (status, body, headers = {}) => new Response(Buffer.isBuffer(body) ? body : JSON.stringify(body), { status, headers });
+  const error = (status, code, message) => reply(status, { error: { code: status, status: code, message } });
+  g.say = (space, m) => { const at = time(), id = `m${++g.n}`; const msg = { name: `${space}/messages/${id}`, createTime: at, thread: { name: `${space}/threads/${id}` }, sender: { name: 'users/77', displayName: 'דנה כהן', type: 'HUMAN' }, ...m }; if (msg.text && !msg.formattedText) msg.formattedText = msg.text; g.messages.push(msg); g.spaces.find((s) => s.name === space).lastActiveTime = at; return msg; };
+  g.fetch = async (input, init = {}) => {
+    const u = new URL(input), method = init.method || 'GET';
+    if (u.host === 'oauth2.googleapis.com') {
+      const p = new URLSearchParams(init.body);
+      if (p.get('grant_type') === 'refresh_token') return g.revoked ? reply(400, { error: 'invalid_grant' }) : reply(200, { access_token: 'user', expires_in: 3600 });
+      if (p.get('grant_type') === 'authorization_code') return reply(200, { access_token: 'user', expires_in: 3600, refresh_token: 'r1', scope: g.scope, id_token: `x.${Buffer.from(JSON.stringify(g.identity)).toString('base64url')}.x` });
+      return reply(200, { access_token: 'bot', expires_in: 3600 });
+    }
+    const bot = init.headers.authorization === 'Bearer bot';
+    if (!bot && init.headers.authorization !== 'Bearer user') return error(401, 'UNAUTHENTICATED', 'no');
+    g.calls.push(`${method} ${u.pathname}`);
+    if (g.fail) { const f = g.fail(method, u.pathname); if (f) { if (f === 'net') throw new TypeError('fetch failed'); return error(f, 'X', 'forced'); } }
+    let m;
+    if (u.pathname === '/v1/spaces:setup') {
+      const b = JSON.parse(init.body);
+      if (b.space.externalUserAllowed && g.noExternal) return error(403, 'PERMISSION_DENIED', 'external not allowed');
+      if (g.spaces.some((s) => s.displayName === b.space.displayName)) return error(409, 'ALREADY_EXISTS', 'dup');
+      const s = { name: `spaces/S${g.spaces.length + 1}`, members: [], createTime: time(), spaceUri: 'https://chat.google.com/room/x', ...b.space }; g.spaces.push(s); return reply(200, s);
+    }
+    if (u.pathname === '/v1/spaces') return reply(200, { spaces: g.spaces });
+    if ((m = /^\/v1\/(spaces\/\w+)\/members$/.exec(u.pathname))) { g.spaces.find((s) => s.name === m[1]).members.push(JSON.parse(init.body).member.name); return reply(200, {}); }
+    if ((m = /^\/upload\/v1\/(spaces\/\w+)\/attachments:upload$/.exec(u.pathname))) {
+      const cut = /boundary=(.+)$/.exec(init.headers['content-type'])[1], parts = init.body.toString('latin1').split(`--${cut}`);
+      const [, meta] = parts[1].split('\r\n\r\n'), [head, ...data] = parts[2].split('\r\n\r\n'), token = `t${++g.n}`;
+      g.media.set(token, { space: m[1], filename: JSON.parse(Buffer.from(meta, 'latin1').toString()).filename, mime: /content-type: (.+)/i.exec(head)[1].trim(), buf: Buffer.from(data.join('\r\n\r\n').slice(0, -2), 'latin1') });
+      return reply(200, { attachmentDataRef: { attachmentUploadToken: token } });
+    }
+    if ((m = /^\/v1\/(spaces\/\w+)\/messages$/.exec(u.pathname))) {
+      if (!g.spaces.some((s) => s.name === m[1])) return error(404, 'NOT_FOUND', 'no space');
+      if (method === 'POST') {
+        const b = JSON.parse(init.body), id = u.searchParams.get('messageId');
+        if (!/^client-[a-z0-9-]{1,56}$/.test(id)) return error(400, 'INVALID_ARGUMENT', 'bad id');
+        if (Buffer.byteLength(b.text) > 4096) return error(400, 'INVALID_ARGUMENT', 'too long');
+        if (g.messages.some((x) => x.clientAssignedMessageId === id)) return error(409, 'ALREADY_EXISTS', 'dup');
+        for (const a of b.attachment || []) if (g.media.get(a.attachmentDataRef.attachmentUploadToken)?.space !== m[1]) return error(400, 'INVALID_ARGUMENT', 'bad attachment');
+        const r = g.say(m[1], { ...b, sender: { name: bot ? 'users/app' : 'users/1', type: bot ? 'BOT' : 'HUMAN' }, clientAssignedMessageId: id });
+        if (g.dropReply) { g.dropReply = false; throw new TypeError('fetch failed'); }
+        return reply(200, r);
+      }
+      const after = /^createTime > "(.+)"$/.exec(u.searchParams.get('filter'))[1];
+      // like the real service might, the custom id is not echoed back
+      return reply(200, { messages: g.messages.filter((x) => x.name.startsWith(`${m[1]}/`) && x.createTime > after).map(({ clientAssignedMessageId, ...x }) => x) });
+    }
+    if ((m = /^\/v1\/(spaces\/\w+\/messages\/[\w-]+)$/.exec(u.pathname))) {
+      const i = g.messages.findIndex((x) => x.name === m[1] || x.clientAssignedMessageId === m[1].split('/').at(-1)); if (i < 0) return error(404, 'NOT_FOUND', 'x');
+      if (method === 'DELETE') { g.messages.splice(i, 1); return reply(200, {}); }
+      if (method === 'PATCH') g.messages[i].text = JSON.parse(init.body).text;
+      return reply(200, g.messages[i]);
+    }
+    if ((m = /^\/v1\/media\/(.+)$/.exec(u.pathname))) { const f = g.media.get(m[1]); return f ? reply(200, f.buf) : error(404, 'NOT_FOUND', 'x'); }
+    if ((m = /^\/v1\/(spaces\/\w+)$/.exec(u.pathname))) return g.spaces.some((s) => s.name === m[1]) ? reply(200, {}) : error(404, 'NOT_FOUND', 'x');
+    return error(404, 'NOT_FOUND', u.pathname);
+  };
+  return g;
+}
+
+export function fakeWa() {
+  const w = Object.assign(new EventEmitter(), { online: true, sent: [], files: new Map(), names: {} });
+  return Object.assign(w, {
+    ready: () => w.online, myName: () => 'קותיס', nameOf: (ids) => ids.map((i) => w.names[i]).find(Boolean) || '',
+    async send(jid, content, opt) { if (w.sendFail) { const e = w.sendFail; w.sendFail = null; throw e; } w.sent.push({ jid, content, ...opt }); },
+    async download(raw) { const f = w.files.get(raw.key.id); if (!f) throw Object.assign(new Error('gone'), { statusCode: 410 }); return f; },
+    status: () => ({ state: 'open', qr: '', me: '972500000000', detail: '' }), connect() {}, async stop() {}, async logout() {}, async groups() { return []; }, async lookup() { return null; },
+  });
+}

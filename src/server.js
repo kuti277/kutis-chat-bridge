@@ -1,0 +1,150 @@
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { dirname, extname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { openDb } from './db.js';
+import { createWa } from './wa.js';
+import { createGoogle } from './google.js';
+import { createBridge } from './bridge.js';
+import { cleanName } from './text.js';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+// outside the program folder: holds the WhatsApp session and the Google sign-in, and must survive an update
+const HOME = process.env.KUTIS_HOME || join(homedir(), 'KUTIS-Chat-Bridge');
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, myName: '', members: [] };
+class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
+
+export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', waFactory = createWa, googleFetch } = {}) {
+  const local = LOOPBACK.has(host);
+  if (!local && password.length < 10) throw new Error('בהפעלה בשרת חובה להגדיר ADMIN_PASSWORD באורך 10 תווים לפחות');
+  mkdirSync(data, { recursive: true });
+  const db = openDb(join(data, 'bridge.db'));
+  let settings = { ...DEFAULTS, ...db.get('settings', {}) };
+  db.cleanup(); const timer = setInterval(db.cleanup, 3_600_000); timer.unref();
+
+  let bridge;
+  const wa = waFactory({ db, file: join(data, 'wa-session.db'), onMessage: (m) => bridge.fromWhatsApp(m), onOpen: () => bridge.tick() });
+  const gc = createGoogle({ db, ...(googleFetch ? { fetch: googleFetch } : {}) });
+  bridge = createBridge({ db, wa, gc, settings: () => settings });
+
+  /* ---------- access ---------- */
+  const tokens = new Map(), tries = new Map();
+  const same = (a, b) => { const h = (x) => createHash('sha256').update(String(x)).digest(); return timingSafeEqual(h(a), h(b)); };
+  const cookie = (req) => /(?:^|;\s*)kbridge=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
+  const signedIn = (req) => { if (!password) return true; const exp = tokens.get(cookie(req)); return !!exp && exp > Date.now(); };
+  function guard(req) {
+    const name = (req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+    if (local && (!LOOPBACK.has(name) || req.headers['x-forwarded-for'])) throw new Fail(403, 'מסך הניהול נפתח רק מהמחשב הזה');
+    if (req.method !== 'GET') {
+      const o = req.headers.origin;
+      if (o && (o === 'null' || new URL(o).host !== req.headers.host)) throw new Fail(403, 'בקשה מאתר אחר');
+      if (!/^application\/json/.test(req.headers['content-type'] || '')) throw new Fail(415, 'נדרש JSON');
+    }
+  }
+  async function body(req) {
+    const chunks = []; let n = 0;
+    for await (const c of req) { n += c.length; if (n > 200_000) throw new Fail(413, 'הבקשה גדולה מדי'); chunks.push(c); }
+    if (!n) return {};
+    try { return JSON.parse(Buffer.concat(chunks)) || {}; } catch { throw new Fail(400, 'JSON לא תקין'); }
+  }
+  const bad = async (fn) => { try { return await fn(); } catch (e) { throw e instanceof Fail ? e : new Fail(400, e.message); } };
+
+  const api = {
+    'GET state': () => ({
+      wa: wa.status(), google: gc.status(), settings, problem: bridge.problem(), password: !!password, local,
+      waiting: db.one('SELECT COUNT(*) n FROM jobs WHERE done=0').n, chats: db.one('SELECT COUNT(*) n FROM links WHERE space IS NOT NULL').n,
+      today: Object.fromEntries(db.all('SELECT dir, COUNT(*) n FROM jobs WHERE done=1 AND error IS NULL AND at>? GROUP BY dir', new Date().setHours(0, 0, 0, 0)).map((r) => [r.dir, r.n])),
+    }),
+    'POST settings': (b) => {
+      const s = { ...settings };
+      for (const k of ['active', 'groups', 'privateChats', 'namesInPrivate']) if (k in b) s[k] = !!b[k];
+      if ('myName' in b) s.myName = cleanName(b.myName);
+      if ('members' in b) {
+        const list = [...new Set(String(b.members).split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))], wrong = list.find((x) => !/^[\w.+-]+@[\w-]+(\.[\w-]+)+$/.test(x));
+        if (wrong) throw new Fail(400, `כתובת לא תקינה: ${wrong}`); if (list.length > 45) throw new Fail(400, 'אפשר להוסיף עד 45 כתובות');
+        s.members = list;
+      }
+      if (s.active !== settings.active) (s.active ? bridge.resume : bridge.suspend)();
+      settings = s; db.set('settings', s); return s;
+    },
+    'POST wa/connect': async () => { wa.connect(); await new Promise((r) => { setTimeout(r, 300); }); return wa.status(); },
+    'POST wa/logout': async () => { await wa.logout(); return wa.status(); },
+    'POST google/client': (b) => bad(() => { gc.saveClient(String(b.text || '')); return gc.status(); }),
+    'POST google/robot': (b) => bad(() => { gc.saveRobot(String(b.text || '')); return gc.status(); }),
+    'POST google/start': () => bad(() => ({ url: gc.authUrl(`http://127.0.0.1:${port}`) })),
+    'POST google/finish': (b) => bad(async () => { let u; try { u = new URL(String(b.url || '').trim()); } catch { throw new Error('צריך להדביק את הכתובת המלאה משורת הכתובת'); } return { email: await gc.finish(u.searchParams) }; }),
+    'POST google/disconnect': async () => { await gc.disconnect(); return gc.status(); },
+    'GET chats': () => db.all('SELECT l.wa, l.name, l.is_group, l.on_, l.uri, l.last_at, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM jobs j WHERE j.wa=l.wa AND j.done=0) waiting FROM links l ORDER BY l.last_at DESC LIMIT 500').map((c) => ({ ...c, uri: /^https:\/\//.test(c.uri || '') ? c.uri : '' })),
+    'POST chats/toggle': (b) => { const l = db.one('SELECT wa FROM links WHERE wa=?', String(b.wa)); if (!l) throw new Fail(404, 'השיחה לא נמצאה'); bridge.toggle(l.wa, !!b.on); return {}; },
+    'GET groups': () => bad(async () => { const have = new Set(db.all('SELECT wa FROM links WHERE space IS NOT NULL').map((r) => r.wa)); return (await wa.groups()).filter((g) => !have.has(g.id)).sort((a, b) => a.name.localeCompare(b.name, 'he')); }),
+    'POST chats/open': (b) => bad(async () => {
+      if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל');
+      if (b.group) { const g = (await wa.groups()).find((x) => x.id === b.group); if (!g) throw new Error('הקבוצה לא נמצאה'); return bridge.open(g.id, g.name, true); }
+      const d = String(b.phone || '').replace(/\D/g, '').replace(/^0(?=\d{8,9}$)/, '972'); if (!/^\d{10,15}$/.test(d)) throw new Error('מספר הטלפון לא תקין');
+      const jid = await wa.lookup(d); if (!jid) throw new Error('למספר הזה אין וואטסאפ');
+      return bridge.open(jid, cleanName(b.name) || wa.nameOf([jid]) || `+${d}`, false);
+    }),
+    'GET log': () => db.all('SELECT * FROM log ORDER BY id DESC LIMIT 200'),
+  };
+
+  async function route(req, res) {
+    const u = new URL(req.url, 'http://x'), path = u.pathname;
+    const send = (status, value, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(value)); };
+    if (path === '/health') return send(200, { ok: true });
+    guard(req);
+    if (path === '/' && u.searchParams.has('state')) { // back from Google's consent screen
+      let q = ''; try { await gc.finish(u.searchParams); } catch (e) { q = `?error=${encodeURIComponent(e.message)}`; }
+      res.writeHead(303, { location: `/${q}` }); return res.end();
+    }
+    if (path === '/api/login' && req.method === 'POST') {
+      const ip = req.socket.remoteAddress, t = tries.get(ip) || { n: 0, at: 0 };
+      if (Date.now() - t.at > 60_000) t.n = 0;
+      if (t.n >= 8) throw new Fail(429, 'יותר מדי ניסיונות. לנסות שוב בעוד דקה.');
+      t.n++; t.at = Date.now(); tries.set(ip, t);
+      if (!password || !same((await body(req)).password, password)) throw new Fail(401, 'סיסמה שגויה');
+      tries.delete(ip); const token = randomBytes(24).toString('base64url'); tokens.set(token, Date.now() + 14 * 86_400_000);
+      return send(200, {}, { 'set-cookie': `kbridge=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=1209600${local ? '' : '; Secure'}` });
+    }
+    if (path.startsWith('/api/')) {
+      if (!signedIn(req)) throw new Fail(401, 'צריך להיכנס');
+      const fn = api[`${req.method} ${path.slice(5)}`]; if (!fn) throw new Fail(404, 'לא נמצא');
+      return send(200, (await fn(req.method === 'POST' ? await body(req) : {})) ?? {});
+    }
+    const file = { '/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/icon.svg': 'icon.svg' }[path];
+    if (!file || req.method !== 'GET') throw new Fail(404, 'לא נמצא');
+    res.writeHead(200, { 'content-type': `${TYPES[extname(file)]}; charset=utf-8`, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'" });
+    res.end(await readFile(join(root, 'public', file)));
+  }
+  const server = createServer((req, res) => route(req, res).catch((e) => {
+    if (!(e instanceof Fail)) db.log('error', 'שרת', e.stack || e.message);
+    if (!res.headersSent) res.writeHead(e.status || 500, { 'content-type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: e instanceof Fail ? e.message : 'שגיאה פנימית. הפרטים ביומן.' }));
+  }));
+  await new Promise((ok, no) => { server.once('error', no); server.listen(port, host, ok); });
+  if (db.get('wa_linked')) wa.connect();
+  bridge.start();
+  return {
+    port: server.address().port, db, bridge, gc,
+    async close() { clearInterval(timer); server.closeAllConnections(); await new Promise((r) => { server.close(r); }); await wa.stop(); await bridge.stop(); db.close(); },
+  };
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const port = Number(process.env.PORT || 4720), url = `http://127.0.0.1:${port}`;
+  const open = () => { if (process.env.OPEN_BROWSER === '1') spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', windowsHide: true, detached: true }).unref(); };
+  process.on('unhandledRejection', (e) => console.error(e));
+  try {
+    const s = await startServer({ port, host: process.env.HOST || '127.0.0.1', password: process.env.ADMIN_PASSWORD || '', ...(process.env.DATA_DIR ? { data: process.env.DATA_DIR } : {}) });
+    console.log(`KUTIS Chat Bridge: ${url}`); open();
+    let closing; for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { closing ??= Promise.race([s.close(), new Promise((r) => { setTimeout(r, 8000); })]).then(() => process.exit(0)); });
+  } catch (e) {
+    if (e.code === 'EADDRINUSE') { console.log(`Already running: ${url}`); open(); process.exit(0); }
+    console.error(e.message); process.exit(1);
+  }
+}

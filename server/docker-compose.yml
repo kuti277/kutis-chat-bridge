@@ -1,0 +1,19 @@
+# הפעלה בשרת, מתוך התיקייה server ואחרי מילוי הקובץ .env:  docker compose up -d --build
+services:
+  bridge:
+    build: { context: .., dockerfile: server/Dockerfile }
+    restart: unless-stopped
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?fill ADMIN_PASSWORD in .env}
+      TZ: Asia/Jerusalem
+    volumes: [ "bridge:/data" ]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: [ "80:80", "443:443" ]
+    environment:
+      BRIDGE_DOMAIN: ${BRIDGE_DOMAIN:?fill BRIDGE_DOMAIN in .env}
+    volumes: [ "./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy:/data" ]
+
+volumes: { bridge: {}, caddy: {} }

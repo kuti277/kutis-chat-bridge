@@ -1,0 +1,98 @@
+import { rmSync } from 'node:fs';
+import QRCode from 'qrcode';
+import makeWASocket, { useSqliteAuthState, fetchLatestWaWebVersion, downloadMediaMessage, Browsers, DisconnectReason } from '@whiskeysockets/baileys';
+
+const quiet = { level: 'silent', trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child() { return quiet; } };
+export const plainJid = (j) => String(j || '').replace(/:\d+(?=@)/, '');
+export const phoneOf = (...jids) => { const j = jids.find((x) => x?.endsWith('@s.whatsapp.net')); return j ? j.split(/[:@]/)[0] : ''; };
+const CHAT = /@(s\.whatsapp\.net|lid|g\.us)$/;
+
+/** WhatsApp Web connection to a scanned number (not an official Meta product). */
+export function createWa({ db, file, onMessage, onOpen = () => {} }) {
+  let sock = null, auth = null, state = 'off', qr = '', me = '', detail = '';
+  const groups = new Map();
+  const wipe = () => { for (const s of ['', '-wal', '-shm']) rmSync(file + s, { force: true }); };
+  const person = (id, name, saved) => { if (id && name) db.run('INSERT INTO people VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, saved=excluded.saved WHERE excluded.saved>=saved', plainJid(id), name, saved ? 1 : 0); };
+  const contacts = (list) => { for (const c of list) for (const id of [c.id, c.lid, c.phoneNumber]) { person(id, c.name, true); person(id, c.notify || c.verifiedName, false); } };
+
+  async function stop() {
+    const s = sock, a = auth; sock = auth = null; qr = ''; state = 'off';
+    if (s) { try { await s.disconnect(); } catch { /* closed */ } }
+    try { a?.close(); } catch { /* closed */ }
+  }
+  async function connect() {
+    if (state !== 'off') return;
+    state = 'connecting'; detail = '';
+    try {
+      auth = await useSqliteAuthState({ dbPath: file, driver: 'node:sqlite' });
+      const { version } = await fetchLatestWaWebVersion().catch(() => ({}));
+      const s = sock = makeWASocket({
+        auth: auth.state, logger: quiet, autoConnect: false, browser: Browsers.windows('KUTIS Chat Bridge'), ...(version ? { version } : {}),
+        syncFullHistory: false, markOnlineOnConnect: false,
+        shouldIgnoreJid: (jid) => /@(broadcast|newsletter)$/.test(jid || ''),
+        cachedGroupMetadata: async (jid) => groups.get(jid),
+      });
+      const save = auth.saveCreds, live = (fn) => (x) => { if (s === sock) Promise.resolve().then(() => fn(x)).catch((e) => db.log('error', 'וואטסאפ', e.message)); };
+      s.ev.on('creds.update', live(save));
+      s.ev.on('connection.update', live(async (u) => {
+        if (u.qr) { qr = await QRCode.toDataURL(u.qr, { width: 320, margin: 2 }); state = 'qr'; }
+        if (u.connection === 'open') {
+          state = 'open'; qr = ''; detail = ''; me = phoneOf(s.user?.id, s.user?.phoneNumber);
+          if (!db.get('wa_since')) db.set('wa_since', Date.now());
+          db.set('wa_linked', true); db.log('info', 'וואטסאפ', 'מחובר');
+          await loadGroups().catch((e) => db.log('error', 'טעינת קבוצות', e.message));
+          onOpen();
+        }
+        if (u.connection === 'close') {
+          const code = u.lastDisconnect?.error?.output?.statusCode;
+          if (code === DisconnectReason.loggedOut) { await stop(); wipe(); db.set('wa_linked', false); db.del('wa_since'); detail = 'החיבור נותק מהטלפון. צריך לסרוק שוב.'; db.log('error', 'וואטסאפ', detail); return; }
+          if (code === DisconnectReason.connectionReplaced) { await stop(); detail = 'החיבור נפתח במקום אחר.'; return; }
+          if (code === DisconnectReason.forbidden) { await stop(); detail = 'וואטסאפ חסם את המספר הזה.'; db.log('error', 'וואטסאפ', detail); return; }
+          if (!s.user && code !== DisconnectReason.restartRequired) { await stop(); detail = 'הקוד פג. אפשר לבקש קוד חדש.'; return; }
+          state = 'connecting'; detail = 'מתחבר מחדש…';
+        }
+      }));
+      s.ev.on('contacts.upsert', live(contacts)); s.ev.on('contacts.update', live(contacts));
+      s.ev.on('messaging-history.set', live((h) => contacts(h.contacts || [])));
+      const forget = (id) => groups.delete(id);
+      s.ev.on('groups.update', live((l) => l.forEach((g) => forget(g.id))));
+      s.ev.on('group-participants.update', live((g) => forget(g.id)));
+      s.ev.on('messages.upsert', live(async ({ messages }) => { for (const m of messages) await incoming(m); }));
+      s.ev.on('messages.update', live(async (list) => {
+        // edits that arrive encrypted are only readable here
+        for (const { key, update } of list) if (update?.message?.editedMessage?.message) await incoming({ key: { ...key, id: `${key.id}~edit` }, messageTimestamp: update.messageTimestamp, message: { protocolMessage: { type: 14, key: { id: key.id }, editedMessage: update.message.editedMessage.message } } });
+      }));
+      s.connect().catch((e) => { if (s === sock && state === 'connecting') { stop(); detail = `החיבור נכשל: ${e.message}`; } });
+    } catch (e) { await stop(); detail = `החיבור נכשל: ${e.message}`; db.log('error', 'וואטסאפ', e.message); }
+  }
+  async function group(jid) { if (!groups.has(jid)) groups.set(jid, await sock.groupMetadata(jid)); return groups.get(jid); }
+  async function loadGroups() { if (state !== 'open') throw new Error('קודם צריך לחבר את הוואטסאפ'); for (const g of Object.values(await sock.groupFetchAllParticipating())) groups.set(g.id, g); }
+  const nameOf = (ids, push) => {
+    const rows = ids.filter(Boolean).map((id) => db.one('SELECT name,saved FROM people WHERE id=?', plainJid(id))).filter(Boolean), phone = phoneOf(...ids);
+    return rows.find((r) => r.saved)?.name || push || rows[0]?.name || (phone ? `+${phone}` : '');
+  };
+
+  async function incoming(m) {
+    const k = m.key, jid = k?.remoteJid;
+    if (!m.message || !jid || !CHAT.test(jid)) return;
+    const at = Number(m.messageTimestamp || 0) * 1000, since = db.get('wa_since');
+    if (!since || at < since - 5000) return; // history from before the bridge was connected
+    const isGroup = jid.endsWith('@g.us'), ids = (isGroup ? [jid] : [k.remoteJidAlt, jid]).filter((x) => x && CHAT.test(x)).map(plainJid).sort((a, b) => a.endsWith('@lid') - b.endsWith('@lid'));
+    const authors = (isGroup ? [k.participantAlt, k.participant] : ids).filter(Boolean).map(plainJid);
+    if (!k.fromMe && m.pushName) for (const a of authors) person(a, m.pushName, false);
+    const chatName = isGroup ? await group(jid).then((g) => g.subject, () => '') : nameOf(ids, k.fromMe ? '' : m.pushName);
+    await onMessage({ ids, id: k.id, fromMe: !!k.fromMe, authors, author: k.fromMe ? '' : nameOf(authors, m.pushName), isGroup, chatName: chatName || (isGroup ? 'קבוצה' : 'שיחה'), at, raw: { key: k, message: m.message, messageTimestamp: m.messageTimestamp } });
+  }
+
+  return {
+    connect, stop, nameOf,
+    status: () => ({ state, qr, me, detail }),
+    ready: () => state === 'open',
+    myName: () => sock?.user?.name || '',
+    async groups() { await loadGroups(); return [...groups.values()].map((g) => ({ id: g.id, name: g.subject || 'קבוצה', size: g.participants?.length || 0 })); },
+    async lookup(phone) { const [r] = await sock.onWhatsApp(phone); return r?.exists ? plainJid(r.jid) : null; },
+    async logout() { const s = sock; if (s && state === 'open') await s.logout().catch(() => {}); await stop(); wipe(); db.set('wa_linked', false); db.del('wa_since'); detail = ''; me = ''; },
+    async send(jid, content, { id, quoted }) { if (state !== 'open') throw new Error('הוואטסאפ לא מחובר'); return sock.sendMessage(jid, content, { messageId: id, ...(quoted ? { quoted } : {}) }); },
+    download: (raw) => downloadMediaMessage(raw, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage, logger: quiet }),
+  };
+}

@@ -1,0 +1,257 @@
+import { createHash } from 'node:crypto';
+import { BufferJSON } from '@whiskeysockets/baileys';
+import { readContent } from './content.js';
+import { forChat, forWhatsApp, MAX_CHAT } from './media.js';
+import { bold, cleanName, fromChatText, snippet, split, toChatText } from './text.js';
+import { OWN_ID } from './google.js';
+
+const sha = (t) => createHash('sha1').update(t).digest('hex');
+const uuid = (t) => { const h = sha(t); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`; };
+const waId = (t) => `3EB0${sha(t).slice(0, 18).toUpperCase()}`;
+const chatId = (wa, id, n) => `${OWN_ID}${sha(`${wa}|${id}`).slice(0, 32)}-${n}`;
+const DAY = 86_400_000, GIVE_UP = 3 * DAY, MIN = 60_000;
+
+/**
+ * The two-way engine. Every message becomes a stored job first, and jobs of one chat and direction run in order,
+ * so nothing is lost or reordered when one side is offline or the program restarts.
+ */
+export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900 }) {
+  const running = new Map(), locks = new Map(), retry = new Map();
+  let problem = '', timer = null, ticking = false, lastList = 0, cold = 0, hasActivity = false, waNext = 0;
+  const link = (id) => db.one('SELECT * FROM links WHERE wa=?', id);
+  const active = () => settings().active && gc.configured();
+
+  /** One WhatsApp chat can show up under a phone id or a hidden id; both must land in one link. */
+  function resolve(ids) {
+    const known = ids.map((id) => db.one('SELECT wa FROM alias WHERE id=?', id)?.wa).find(Boolean);
+    const found = [...ids, known].filter(Boolean).map(link).find(Boolean);
+    let id = found?.wa || known || ids[0];
+    if (id.endsWith('@lid') && !ids[0].endsWith('@lid')) { // the phone number became known: it is the better key
+      if (found) db.tx(() => { for (const t of ['links', 'map', 'jobs']) db.run(`UPDATE ${t} SET wa=? WHERE wa=?`, ids[0], id); });
+      db.run('UPDATE alias SET wa=? WHERE wa=?', ids[0], id); id = ids[0];
+    }
+    for (const x of ids) if (x !== id) db.run('INSERT OR REPLACE INTO alias VALUES(?,?)', x, id);
+    return id;
+  }
+  const ensure = (id, name, isGroup) => { db.run('INSERT INTO links(wa,name,is_group,last_at) VALUES(?,?,?,?) ON CONFLICT(wa) DO NOTHING', id, cleanName(name) || 'שיחה', isGroup ? 1 : 0, now()); return link(id); };
+  const enqueue = (dir, id, key, payload) => db.run('INSERT INTO jobs(dir,wa,key,payload,at) VALUES(?,?,?,?,?) ON CONFLICT(key) DO NOTHING', dir, id, key, JSON.stringify(payload, BufferJSON.replacer), now()).changes;
+  const withLock = (space, fn) => { const p = (locks.get(space) || Promise.resolve()).then(fn, fn), tail = p.catch(() => {}); locks.set(space, tail); tail.then(() => { if (locks.get(space) === tail) locks.delete(space); }); return p; };
+
+  /* ---------- WhatsApp -> Chat ---------- */
+  async function fromWhatsApp(m) {
+    if (!active() || db.one('SELECT 1 FROM sent WHERE wa_id=?', m.id)) return false;
+    const s = settings(); if (m.isGroup ? !s.groups : !s.privateChats) return false;
+    const c = readContent(m.raw); if (!c) return false;
+    const id = resolve(m.ids), l = ensure(id, m.chatName, m.isGroup);
+    if (!l.on_) return false;
+    const change = c.revoke || c.edit;
+    if (!l.space && change) return false;
+    const key = c.edit ? `edit|${id}|${c.edit}|${sha(c.text)}` : `wa|${id}|${m.id}`;
+    const added = enqueue('wa2gc', id, key, { id: m.id, fromMe: m.fromMe, authors: m.authors, author: m.author, at: m.at, raw: m.raw });
+    db.run('UPDATE links SET last_at=? WHERE wa=?', now(), id);
+    if (added) run('wa2gc', id);
+    return !!added;
+  }
+
+  async function openSpace(l) {
+    const s = settings(), domain = gc.status().account?.domain || '';
+    const members = s.members.filter((e) => e !== gc.status().account?.email), outside = members.some((e) => !e.endsWith(`@${domain}`));
+    let external = outside, name = l.name, sp;
+    for (let i = 0; !sp; i++) {
+      try { sp = await gc.createSpace({ name: name.slice(0, 128), requestId: uuid(`${l.wa}|${l.gen}|${name}|${external}`), external }); } catch (e) {
+        if (e.status === 409 && i < 5) { name = i ? `${l.name} (${i + 1})` : `${l.name} ${l.wa.endsWith('@s.whatsapp.net') ? l.wa.split('@')[0] : '(וואטסאפ)'}`; continue; }
+        if (external && e.permanent && e.code !== 'NOT_FOUND') { external = false; db.log('error', 'משתתפים מבחוץ', `הארגון לא מאפשר מרחב עם אנשים מחוצה לו: ${e.message}`); continue; }
+        // a set-up problem on Google's side must hold the message, never drop it
+        problem = e.message; e.permanent = false; throw e;
+      }
+    }
+    problem = '';
+    db.run('UPDATE links SET space=?, name=?, cursor=?, uri=?, as_bot=0 WHERE wa=?', sp.name, name, sp.createTime || new Date(now()).toISOString(), sp.spaceUri || '', l.wa);
+    for (const e of members) if (external || e.endsWith(`@${domain}`)) await gc.addMember(sp.name, e).catch((x) => { if (x.status !== 409) db.log('error', 'הוספת משתתף', x.message); });
+    // Google lets the app attach files only in spaces that are closed to outsiders
+    if (gc.canPostAsBot() && !external) await gc.addApp(sp.name).then(() => db.run('UPDATE links SET as_bot=1 WHERE wa=?', l.wa), (x) => db.log('error', 'הוספת האפליקציה', x.message));
+    db.log('info', 'מרחב חדש', name);
+    return link(l.wa);
+  }
+
+  async function toChat(id, p) {
+    let l = link(id); if (!l?.on_) return;
+    const c = readContent(p.raw); if (!c) return;
+    const author = p.fromMe ? settings().myName || wa.myName() || 'אני' : p.author || 'וואטסאפ';
+    for (const j of c.mentions || []) { const n = wa.nameOf([j]); if (n) c.text = c.text.replaceAll(`@${j.split('@')[0]}`, `@${n}`); }
+    if (c.revoke || c.edit) {
+      const rows = db.all('SELECT * FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, c.revoke || c.edit), first = rows[0];
+      // only whoever wrote the message may change its copy
+      if (!first || !!first.from_me !== !!p.fromMe || (!p.fromMe && !p.authors.some((a) => JSON.parse(first.author || '[]').includes(a)))) return;
+      if (c.revoke) { for (const r of rows) { await gc.remove(r.chat_name, !!r.as_bot).catch((e) => { if (e.status !== 404) throw e; }); db.run('DELETE FROM map WHERE chat_name=?', r.chat_name); } return; }
+      await gc.patch(first.chat_name, split(toChatText({ author, text: `${c.text}\n_(נערך)_` }))[0], !!first.as_bot); return;
+    }
+    if (!l.space) l = await openSpace(l);
+    if (c.quote) {
+      const q = db.one('SELECT from_me FROM map WHERE wa=? AND wa_id=?', id, c.quote.id);
+      c.quote.author = q?.from_me ? '' : wa.nameOf([c.quote.jid]);
+    }
+    let file = null, asBot = !!l.as_bot, attachment;
+    if (c.media) {
+      let note;
+      if (c.media.size > MAX_CHAT) note = `[${c.media.label} גדול מ-200MB ולא הועבר]`;
+      else {
+        try {
+          const f = await forChat(await wa.download(p.raw), c.media, p.at);
+          if (f.note) note = f.note; else file = f;
+        } catch (e) {
+          if (![403, 404, 410].includes(e.output?.statusCode ?? e.statusCode) && p.tries < 4) throw e;
+          note = `[${c.media.label}: לא הצלחתי להוריד מוואטסאפ]`; db.log('error', 'הורדה מוואטסאפ', e.message);
+        }
+      }
+      if (file) { try { attachment = await gc.upload(l.space, file, asBot); } catch (e) { if (!e.permanent || e.status === 404) throw e; note = `[${c.media.label}: גוגל צ'אט לא קיבל את הקובץ]`; db.log('error', 'העלאה לצ\'אט', e.message); } }
+      if (note) c.text = [note, c.text].filter(Boolean).join('\n');
+    }
+    const parts = split(toChatText({ author, text: c.text, quote: c.quote }));
+    for (let i = 0; i < parts.length; i++) {
+      await withLock(l.space, async () => {
+        const r = await gc.post(l.space, { id: chatId(id, p.id, i), text: parts[i], attachment: i ? undefined : attachment, asBot });
+        db.run('INSERT OR REPLACE INTO map VALUES(?,?,?,?,?,?,?,?,?)', r.name, id, p.id, p.fromMe ? 1 : 0, JSON.stringify(p.authors), snippet(c.text || c.media?.label), r.thread?.name || '', asBot ? 1 : 0, now());
+      });
+    }
+  }
+
+  /* ---------- Chat -> WhatsApp ---------- */
+  async function pollSpace(l) {
+    await withLock(l.space, async () => {
+      const list = await gc.list(l.space, l.cursor); if (!list.length) return;
+      let added = 0;
+      db.tx(() => {
+        for (const m of list) {
+          if (m.sender?.displayName) db.run('INSERT INTO people VALUES(?,?,0) ON CONFLICT(id) DO UPDATE SET name=excluded.name', m.sender.name, m.sender.displayName);
+          const own = m.clientAssignedMessageId?.startsWith(OWN_ID) || m.sender?.type === 'BOT' || db.one('SELECT 1 FROM map WHERE chat_name=?', m.name);
+          if (!own && !m.deleteTime && !m.privateMessageViewer) added += enqueue('gc2wa', l.wa, `gc|${m.name}`, m);
+          l.cursor = m.createTime;
+        }
+        db.run('UPDATE links SET cursor=?, last_at=? WHERE wa=?', l.cursor, now(), l.wa);
+      });
+      if (added) run('gc2wa', l.wa);
+    });
+  }
+
+  async function toWhatsApp(id, m) {
+    const l = link(id); if (!l?.on_) return;
+    const s = settings(), acc = gc.status().account;
+    const isMe = m.sender?.name === `users/${acc?.id}`;
+    const name = (isMe && (s.myName || acc?.name)) || m.sender?.displayName || db.one('SELECT name FROM people WHERE id=?', m.sender?.name || '')?.name || 'משתמש בצ\'אט';
+    const head = l.is_group || s.namesInPrivate ? bold(name) : '';
+    let text = fromChatText(m);
+    const items = [];
+    for (const a of m.attachment || []) {
+      if (a.source === 'DRIVE_FILE' || a.driveDataRef) { text = [text, `📎 ${a.contentName || 'קובץ מדרייב'}: https://drive.google.com/open?id=${a.driveDataRef?.driveFileId}`].filter(Boolean).join('\n'); continue; }
+      try { items.push(await forWhatsApp(await gc.download(a.attachmentDataRef?.resourceName, MAX_CHAT), a.contentType, a.contentName)); } catch (e) {
+        if (!e.permanent) throw e;
+        text = [text, `[הקובץ ${a.contentName || ''} לא הועבר]`].filter(Boolean).join('\n'); db.log('error', 'הורדה מצ\'אט', e.message);
+      }
+    }
+    for (const g of m.attachedGifs || []) {
+      const buf = await gif(g.uri);
+      if (buf) items.push(await forWhatsApp(buf, 'image/gif', 'gif.gif')); else text = [text, g.uri].filter(Boolean).join('\n');
+    }
+    if (!text && !items.length) return;
+    const q = db.one('SELECT * FROM map WHERE chat_name=?', m.quotedMessageMetadata?.name || '') || (m.threadReply && db.one('SELECT * FROM map WHERE thread=? ORDER BY at LIMIT 1', m.thread?.name || '')) || null;
+    let quoted = q ? { key: { remoteJid: id, id: q.wa_id, fromMe: !!q.from_me, ...(l.is_group && !q.from_me ? { participant: JSON.parse(q.author || '[]').at(-1) } : {}) }, message: { conversation: q.snippet || 'הודעה' } } : undefined;
+    const out = [], body = [head, text].filter(Boolean).join('\n');
+    const captioned = items.findIndex((i) => !i.solo);
+    if (captioned < 0) out.push({ text: text || !items.length ? body : head ? `${items[0].solo} מאת ${head}` : '' });
+    items.forEach((it, i) => out.push(i === captioned ? { ...it.content, ...(body ? { caption: body } : {}) } : it.content));
+    for (const [i, content] of out.entries()) {
+      if (content.text === '') continue;
+      const mid = waId(`${m.name}|${i}`);
+      if (p2done.has(mid)) continue;
+      // recorded before sending, so the echo that comes back from WhatsApp is recognised
+      db.run('INSERT OR IGNORE INTO sent VALUES(?,?)', mid, now());
+      const wait = waNext - Date.now(); waNext = Math.max(Date.now(), waNext) + pause; if (wait > 0) await new Promise((r) => { setTimeout(r, wait); });
+      await wa.send(id, content, { id: mid, quoted }); quoted = undefined;
+      p2done.add(mid); if (p2done.size > 5000) p2done.delete(p2done.values().next().value);
+      db.run('INSERT OR REPLACE INTO map VALUES(?,?,?,1,?,?,?,0,?)', m.name, id, mid, '[]', snippet(content.text ?? content.caption ?? text ?? ''), m.thread?.name || '', now());
+    }
+  }
+  const p2done = new Set();
+  async function gif(uri) {
+    try {
+      if (!/^https:\/\/([\w-]+\.)*(tenor\.com|giphy\.com|googleusercontent\.com|gstatic\.com|klipy\.com)\//.test(uri)) return null;
+      const r = await fetch(uri, { signal: AbortSignal.timeout(30_000) });
+      if (!r.ok || !/^image\/gif/.test(r.headers.get('content-type') || '') || Number(r.headers.get('content-length')) > 20e6) return null;
+      return Buffer.from(await r.arrayBuffer());
+    } catch { return null; }
+  }
+
+  /* ---------- queue ---------- */
+  const up = { wa2gc: () => gc.ready(), gc2wa: () => wa.ready() && gc.ready() };
+  function run(dir, id) {
+    const lane = `${dir}|${id}`; if (running.has(lane)) return running.get(lane);
+    if (running.size >= 6) return null; // the timer picks it up again
+    const p = (async () => {
+      for (;;) {
+        if (!settings().active || !up[dir]()) return;
+        const j = db.one('SELECT * FROM jobs WHERE done=0 AND dir=? AND wa=? ORDER BY id LIMIT 1', dir, id);
+        if (!j || j.next_at > now()) return;
+        const payload = JSON.parse(j.payload, BufferJSON.reviver); payload.tries = j.tries;
+        try {
+          await (dir === 'wa2gc' ? toChat : toWhatsApp)(id, payload);
+          db.run('UPDATE jobs SET done=1, payload=NULL, error=NULL WHERE id=?', j.id);
+        } catch (e) {
+          if (!up[dir]()) return; // went offline in the middle: not the message's fault
+          const l = link(id);
+          if (dir === 'wa2gc' && e.status === 404 && l?.space && !(await gc.exists(l.space).catch(() => true))) {
+            db.run('UPDATE links SET space=NULL, gen=gen+1 WHERE wa=?', id); db.log('info', 'מרחב נמחק', `${l.name}: ייפתח מרחב חדש`); e.permanent = false;
+          }
+          if (dir === 'wa2gc' && l?.as_bot && l.space && (e.status === 403 || e.status === 404)) { db.run('UPDATE links SET as_bot=0 WHERE wa=?', id); e.permanent = false; } // the app was removed: go on as the user
+          if (e.status === 403) e.permanent = false; // an access problem of the whole space, not of this message
+          if (e.permanent || now() - j.at > GIVE_UP) { db.run('UPDATE jobs SET done=1, payload=NULL, error=? WHERE id=?', e.message, j.id); db.log('error', dir === 'wa2gc' ? 'לא עבר לצ\'אט' : 'לא עבר לוואטסאפ', `${l?.name || ''}: ${e.message}`); } else {
+            db.run('UPDATE jobs SET tries=tries+1, next_at=?, error=? WHERE id=?', now() + Math.min(5 * MIN, 2000 * 2 ** j.tries), e.message, j.id);
+            if (retry.get(lane) !== e.message) { retry.set(lane, e.message); db.log('error', 'ניסיון חוזר', `${l?.name || ''}: ${e.message}`); }
+            return;
+          }
+        }
+        retry.delete(lane);
+      }
+    })().catch((e) => db.log('error', 'תור', e.stack || e.message)).finally(() => running.delete(lane));
+    running.set(lane, p); return p;
+  }
+
+  async function tick() {
+    if (ticking) return; ticking = true;
+    try {
+      if (!active()) return;
+      for (const r of db.all('SELECT DISTINCT dir, wa FROM jobs WHERE done=0 AND next_at<=?', now())) run(r.dir, r.wa);
+      if (!gc.ready()) return;
+      const links = db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 ORDER BY last_at DESC'); if (!links.length) return;
+      const due = new Map();
+      if (now() - lastList > 6000) {
+        lastList = now();
+        const byName = new Map(links.map((l) => [l.space, l]));
+        for (const s of await gc.spaces()) if (s.lastActiveTime) { hasActivity = true; const l = byName.get(s.name); if (l && s.lastActiveTime > l.cursor) due.set(l.space, l); }
+      }
+      for (const l of links) if (now() - l.last_at < 15 * MIN && due.size < 30) due.set(l.space, l);
+      for (let i = 0, n = hasActivity ? 5 : 20; i < Math.min(n, links.length); i++) { cold = (cold + 1) % links.length; due.set(links[cold].space, links[cold]); }
+      const list = [...due.values()];
+      await Promise.all(Array.from({ length: 6 }, async () => {
+        for (let l; (l = list.shift());) await pollSpace(link(l.wa)).catch((e) => {
+          if (e.status === 404 || e.status === 403) return; // removed space: noticed on the next message
+          throw e;
+        });
+      }));
+      if (problem.startsWith('קריאה')) problem = '';
+    } catch (e) { problem = `קריאה מצ'אט: ${e.message}`; } finally { ticking = false; }
+  }
+
+  return {
+    fromWhatsApp, tick,
+    start() { timer = setInterval(() => tick(), 3000); },
+    stop() { clearInterval(timer); return Promise.allSettled([...running.values()]); },
+    async idle() { while (running.size) await Promise.allSettled([...running.values()]); },
+    problem: () => problem,
+    async open(id, name, isGroup) { let l = ensure(id, name, isGroup); if (!l.on_) this.toggle(id, true); if (!l.space) l = await openSpace(link(id)); return l; },
+    /** Switching on starts from now: what was written while it was off stays where it was. */
+    toggle(id, on) { db.run('UPDATE links SET on_=?, cursor=CASE WHEN ? THEN ? ELSE cursor END WHERE wa=?', on ? 1 : 0, on ? 1 : 0, new Date(now()).toISOString(), id); if (!on) db.run('UPDATE jobs SET done=1, payload=NULL WHERE wa=? AND done=0', id); },
+    resume() { db.run('UPDATE links SET cursor=?', new Date(now()).toISOString()); },
+    suspend() { db.run('UPDATE jobs SET done=1, payload=NULL WHERE done=0'); },
+  };
+}
