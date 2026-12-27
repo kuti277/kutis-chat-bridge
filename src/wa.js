@@ -9,7 +9,7 @@ const CHAT = /@(s\.whatsapp\.net|lid|g\.us)$/;
 
 /** WhatsApp Web connection to a scanned number (not an official Meta product). */
 export function createWa({ db, file, onMessage, onOpen = () => {} }) {
-  let sock = null, auth = null, state = 'off', qr = '', me = '', detail = '';
+  let sock = null, auth = null, state = 'off', qr = '', me = '', mine = [], detail = '';
   const groups = new Map();
   const wipe = () => { for (const s of ['', '-wal', '-shm']) rmSync(file + s, { force: true }); };
   const person = (id, name, saved) => { if (id && name) db.run('INSERT INTO people VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, saved=excluded.saved WHERE excluded.saved>=saved', plainJid(id), name, saved ? 1 : 0); };
@@ -37,7 +37,7 @@ export function createWa({ db, file, onMessage, onOpen = () => {} }) {
       s.ev.on('connection.update', live(async (u) => {
         if (u.qr) { qr = await QRCode.toDataURL(u.qr, { width: 320, margin: 2 }); state = 'qr'; }
         if (u.connection === 'open') {
-          state = 'open'; qr = ''; detail = ''; me = phoneOf(s.user?.id, s.user?.phoneNumber);
+          state = 'open'; qr = ''; detail = ''; me = phoneOf(s.user?.id, s.user?.phoneNumber); mine = [s.user?.id, s.user?.lid, s.user?.phoneNumber].filter(Boolean).map(plainJid);
           if (!db.get('wa_since')) db.set('wa_since', Date.now());
           db.set('wa_linked', true); db.log('info', 'וואטסאפ', 'מחובר');
           await loadGroups().catch((e) => db.log('error', 'טעינת קבוצות', e.message));
@@ -89,6 +89,14 @@ export function createWa({ db, file, onMessage, onOpen = () => {} }) {
     status: () => ({ state, qr, me, detail }),
     ready: () => state === 'open',
     myName: () => sock?.user?.name || '',
+    isMe: (jid) => mine.includes(plainJid(jid)),
+    /** The people of a group with every name they can be tagged by. */
+    async members(jid) {
+      return ((await group(jid)).participants || []).map((p) => {
+        const ids = [p.id, p.lid, p.phoneNumber].filter(Boolean).map(plainJid), phone = phoneOf(...ids);
+        return { id: ids[0], names: [nameOf(ids), phone, phone && `+${phone}`, phone.startsWith('972') && `0${phone.slice(3)}`].filter(Boolean) };
+      }).filter((p) => !mine.includes(p.id));
+    },
     async groups() { await loadGroups(); return [...groups.values()].map((g) => ({ id: g.id, name: g.subject || 'קבוצה', size: g.participants?.length || 0 })); },
     async lookup(phone) { const [r] = await sock.onWhatsApp(phone); return r?.exists ? plainJid(r.jid) : null; },
     async logout() { const s = sock; if (s && state === 'open') await s.logout().catch(() => {}); await stop(); wipe(); db.set('wa_linked', false); db.del('wa_since'); detail = ''; me = ''; },

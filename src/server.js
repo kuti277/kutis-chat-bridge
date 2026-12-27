@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
 import { createWa } from './wa.js';
 import { createGoogle } from './google.js';
+import { createGmail } from './gmail.js';
 import { createBridge } from './bridge.js';
 import { cleanName } from './text.js';
 
@@ -20,7 +21,7 @@ const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/cs
 const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, myName: '', members: [] };
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
 
-export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', waFactory = createWa, googleFetch } = {}) {
+export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', waFactory = createWa, googleFetch, gmailFactory = createGmail } = {}) {
   const local = LOOPBACK.has(host);
   if (!local && password.length < 10) throw new Error('בהפעלה בשרת חובה להגדיר ADMIN_PASSWORD באורך 10 תווים לפחות');
   mkdirSync(data, { recursive: true });
@@ -30,8 +31,11 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
 
   let bridge;
   const wa = waFactory({ db, file: join(data, 'wa-session.db'), onMessage: (m) => bridge.fromWhatsApp(m), onOpen: () => bridge.tick() });
-  const gc = createGoogle({ db, ...(googleFetch ? { fetch: googleFetch } : {}) });
-  bridge = createBridge({ db, wa, gc, settings: () => settings });
+  const official = createGoogle({ db, ...(googleFetch ? { fetch: googleFetch } : {}) }), gmail = gmailFactory({ db, dir: data });
+  // two ways into Google Chat: a separate browser signed in to any account, or the official connection of a Workspace account
+  const mode = () => db.get('g_mode') || (db.get('g_token') || !local || !gmail.status().available ? 'official' : 'browser');
+  const gc = new Proxy({}, { get: (_, key) => (mode() === 'browser' ? gmail : official)[key] });
+  bridge = createBridge({ db, wa, gc, settings: () => (mode() === 'browser' ? { ...settings, members: [] } : settings) });
 
   /* ---------- access ---------- */
   const tokens = new Map(), tries = new Map();
@@ -57,7 +61,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
 
   const api = {
     'GET state': () => ({
-      wa: wa.status(), google: gc.status(), settings, problem: bridge.problem(), password: !!password, local,
+      wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: local && gmail.status().available }, settings, problem: bridge.problem(), password: !!password, local,
       waiting: db.one('SELECT COUNT(*) n FROM jobs WHERE done=0').n, chats: db.one('SELECT COUNT(*) n FROM links WHERE space IS NOT NULL').n,
       today: Object.fromEntries(db.all('SELECT dir, COUNT(*) n FROM jobs WHERE done=1 AND error IS NULL AND at>? GROUP BY dir', new Date().setHours(0, 0, 0, 0)).map((r) => [r.dir, r.n])),
     }),
@@ -75,10 +79,13 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     },
     'POST wa/connect': async () => { wa.connect(); await new Promise((r) => { setTimeout(r, 300); }); return wa.status(); },
     'POST wa/logout': async () => { await wa.logout(); return wa.status(); },
-    'POST google/client': (b) => bad(() => { gc.saveClient(String(b.text || '')); return gc.status(); }),
-    'POST google/robot': (b) => bad(() => { gc.saveRobot(String(b.text || '')); return gc.status(); }),
-    'POST google/start': () => bad(() => ({ url: gc.authUrl(`http://127.0.0.1:${port}`) })),
-    'POST google/finish': (b) => bad(async () => { let u; try { u = new URL(String(b.url || '').trim()); } catch { throw new Error('צריך להדביק את הכתובת המלאה משורת הכתובת'); } return { email: await gc.finish(u.searchParams) }; }),
+    'POST google/mode': (b) => bad(async () => { if (b.mode !== 'browser' && b.mode !== 'official') throw new Error('אפשרות לא מוכרת'); if (b.mode === 'browser' && !local) throw new Error('החיבור דרך הדפדפן עובד רק במחשב, לא בשרת'); if (b.mode !== mode()) { db.set('g_mode', b.mode); if (b.mode === 'official') await gmail.pause(); } return {}; }),
+    'POST google/signin': () => bad(async () => { if (!local) throw new Error('החיבור דרך הדפדפן עובד רק במחשב'); await gmail.signIn(); return gmail.status(); }),
+    'POST google/signin-done': () => { gmail.finishSignIn(); return {}; },
+    'POST google/client': (b) => bad(() => { official.saveClient(String(b.text || '')); return official.status(); }),
+    'POST google/robot': (b) => bad(() => { official.saveRobot(String(b.text || '')); return official.status(); }),
+    'POST google/start': () => bad(() => ({ url: official.authUrl(`http://127.0.0.1:${port}`) })),
+    'POST google/finish': (b) => bad(async () => { let u; try { u = new URL(String(b.url || '').trim()); } catch { throw new Error('צריך להדביק את הכתובת המלאה משורת הכתובת'); } return { email: await official.finish(u.searchParams) }; }),
     'POST google/disconnect': async () => { await gc.disconnect(); return gc.status(); },
     'GET chats': () => db.all('SELECT l.wa, l.name, l.is_group, l.on_, l.uri, l.last_at, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM jobs j WHERE j.wa=l.wa AND j.done=0) waiting FROM links l ORDER BY l.last_at DESC LIMIT 500').map((c) => ({ ...c, uri: /^https:\/\//.test(c.uri || '') ? c.uri : '' })),
     'POST chats/toggle': (b) => { const l = db.one('SELECT wa FROM links WHERE wa=?', String(b.wa)); if (!l) throw new Fail(404, 'השיחה לא נמצאה'); bridge.toggle(l.wa, !!b.on); return {}; },
@@ -99,7 +106,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     if (path === '/health') return send(200, { ok: true });
     guard(req);
     if (path === '/' && u.searchParams.has('state')) { // back from Google's consent screen
-      let q = ''; try { await gc.finish(u.searchParams); } catch (e) { q = `?error=${encodeURIComponent(e.message)}`; }
+      let q = ''; try { await official.finish(u.searchParams); } catch (e) { q = `?error=${encodeURIComponent(e.message)}`; }
       res.writeHead(303, { location: `/${q}` }); return res.end();
     }
     if (path === '/api/login' && req.method === 'POST') {
@@ -131,7 +138,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   bridge.start();
   return {
     port: server.address().port, db, bridge, gc,
-    async close() { clearInterval(timer); server.closeAllConnections(); await new Promise((r) => { server.close(r); }); await wa.stop(); await bridge.stop(); db.close(); },
+    async close() { clearInterval(timer); server.closeAllConnections(); await new Promise((r) => { server.close(r); }); await wa.stop(); await gmail.stop(); await bridge.stop(); db.close(); },
   };
 }
 

@@ -39,3 +39,27 @@ export function split(text, max = 3900) {
   if (rest || !parts.length) parts.push(rest);
   return parts;
 }
+
+const plain = (s) => String(s || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').toLowerCase();
+/**
+ * Finds "@name" in a message and matches it to people: [{ id, names }]. A full name wins; a first name counts only when one person has it.
+ * Returns the message in pieces: { text } or { id, text }.
+ */
+export function splitTags(text, people) {
+  const full = new Map(), first = new Map();
+  const add = (m, k, id) => { if (k) m.set(k, m.has(k) && m.get(k) !== id ? null : id); }; // null: two people share it
+  for (const p of people) for (const n of p.names) { const k = plain(n).trim(); add(full, k, p.id); if (/\s/.test(k)) add(first, k.split(/\s+/)[0], p.id); }
+  for (const [k, id] of first) if (k.length > 1 && !full.has(k)) full.set(k, id);
+  const keys = [...full.keys()].sort((a, b) => b.length - a.length), out = []; let from = 0;
+  for (const m of text.matchAll(/(?<![\p{L}\p{N}@._-])@/gu)) {
+    if (m.index < from) continue;
+    const rest = text.slice(m.index + 1), low = rest.toLowerCase(); if (low.length !== rest.length) continue;
+    const k = keys.find((x) => low.startsWith(x) && !/^[\p{L}\p{N}]/u.test(low.slice(x.length))), id = k && full.get(k); if (!id) continue;
+    if (m.index > from) out.push({ text: text.slice(from, m.index) });
+    from = m.index + 1 + k.length; out.push({ id, text: text.slice(m.index, from) });
+  }
+  if (from < text.length) out.push({ text: text.slice(from) });
+  return out;
+}
+/** The writer's line and the quoted line on top of a carried message are not the writer's words, so nobody is tagged from them. */
+export function splitBody(text) { const l = text.split('\n'), n = 1 + (l[1]?.startsWith('> ') ? 1 : 0); return [l.slice(0, n).join('\n'), l.length > n ? `\n${l.slice(n).join('\n')}` : '']; }

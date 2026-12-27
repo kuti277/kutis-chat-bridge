@@ -1,4 +1,5 @@
 import { createHash, createSign, randomBytes, randomUUID } from 'node:crypto';
+import { splitBody, splitTags } from './text.js';
 
 const API = 'https://chat.googleapis.com';
 const TOKEN = 'https://oauth2.googleapis.com/token';
@@ -65,6 +66,14 @@ export function createGoogle({ db, fetch: http = fetch, gap = 1100 }) {
     const at = Math.max(Date.now(), (slots.get(space) || 0) + gap); slots.set(space, at);
     if (slots.size > 500) for (const [k, v] of slots) if (v < Date.now() - 60_000) slots.delete(k);
     await sleep(at - Date.now());
+  }
+
+  /** "@name" of someone known from Chat becomes a real mention. */
+  function tag(text) {
+    if (!text?.includes('@')) return text;
+    const [head, body] = splitBody(text), acc = db.get('g_account', null);
+    const people = db.all("SELECT id,name FROM people WHERE id LIKE 'users/%'").map((p) => ({ id: p.id, names: [p.name] })); if (acc?.name) people.push({ id: `users/${acc.id}`, names: [acc.name] });
+    let n = 0; return head + splitTags(body, people).map((t) => (t.id && n++ < 5 ? `<${t.id}>` : t.text)).join('');
   }
 
   return {
@@ -134,7 +143,7 @@ export function createGoogle({ db, fetch: http = fetch, gap = 1100 }) {
     async post(space, { id, text, attachment, asBot }) {
       await slot(space);
       try {
-        return await json('POST', `/v1/${space}/messages`, { query: { messageId: id }, body: { text, markupSyntax: 'MARKUP_SYNTAX_CHAT', ...(attachment ? { attachment: [attachment] } : {}) }, what: 'שליחה לצ\'אט', asBot });
+        return await json('POST', `/v1/${space}/messages`, { query: { messageId: id }, body: { text: tag(text), markupSyntax: 'MARKUP_SYNTAX_CHAT', ...(attachment ? { attachment: [attachment] } : {}) }, what: 'שליחה לצ\'אט', asBot });
       } catch (e) {
         if (e.status !== 409) throw e; // an earlier try did get through
         return json('GET', `/v1/${space}/messages/${id}`, { asBot });

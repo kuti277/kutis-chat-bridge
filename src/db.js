@@ -16,6 +16,7 @@ export function openDb(file) {
     CREATE INDEX IF NOT EXISTS jobs_open ON jobs(done, dir, wa, id);
     CREATE TABLE IF NOT EXISTS alias(id TEXT PRIMARY KEY, wa TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY, name TEXT NOT NULL, saved INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS members(space TEXT, id TEXT, name TEXT, email TEXT, PRIMARY KEY(space, id));
     CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at INTEGER, level TEXT, what TEXT, detail TEXT);
   `);
   const cache = new Map();

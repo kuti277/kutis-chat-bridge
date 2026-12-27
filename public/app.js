@@ -40,14 +40,24 @@ function waCard() {
   return el('section', { className: 'card' }, out);
 }
 function googleCard() {
-  const g = state.google, ok = g.connected && !g.expired;
+  const g = state.google, ok = g.connected && !g.expired, mine = g.mode === 'browser';
   const out = [el('div', { className: 'cardhead' }, el('h2', {}, "גוגל צ'אט"), el('span', { className: `tag ${ok ? 'ok' : g.expired ? 'bad' : ''}` }, ok ? 'מחובר' : g.expired ? 'צריך להתחבר שוב' : 'לא מחובר'))];
   if (g.detail) out.push(el('p', { className: 'note' }, g.detail));
+  const swap = (mode, label) => btn(label, async () => { await api('google/mode', { mode }); await refresh(true); }, 'small');
+  if (mine) {
+    if (g.signingIn) out.push(el('p', {}, 'נפתח חלון של גוגל. נכנסים בו לחשבון, מחכים שהצ\'אט ייפתח ולוחצים כאן:'), el('div', { className: 'row' }, btn('סיימתי להתחבר', async () => { await api('google/signin-done', {}); toast('בודק את החיבור…'); }, 'primary')), el('p', { className: 'hint' }, 'הסיסמה נכתבת בחלון של גוגל. הגשר לא מחובר אליו בזמן ההתחברות.'));
+    else if (g.starting) out.push(el('p', {}, 'בודק את החיבור לגוגל…'));
+    else if (ok) out.push(el('p', {}, 'חשבון: ', el('bdi', { dir: 'ltr' }, g.account.email)), el('div', { className: 'row' }, btn('ניתוק', async () => { if (confirm('לנתק את גוגל מהגשר? ההתחברות תימחק מהמחשב.')) { await api('google/disconnect', {}); await refresh(true); } })));
+    else out.push(el('p', {}, 'מתחברים עם כל חשבון גוגל, גם ‎@gmail.com. הגשר עובד מול דף הצ\'אט בדפדפן נפרד שרץ ברקע.'), el('div', { className: 'row' }, btn('התחברות לגוגל', async () => { toast('פותח…'); await api('google/signin', {}); await refresh(true); }, 'primary')), el('p', { className: 'hint' }, 'זה חיבור לא רשמי. גוגל עלולה להגביל חשבון שפועל כך, ושינוי בדף שלה עלול לעצור את הגשר עד עדכון. מומלץ חשבון נפרד.'));
+    if (!g.signingIn && !g.starting) out.push(el('p', { className: 'swap' }, 'יש חשבון Workspace? ', swap('official', 'מעבר לחיבור הרשמי')));
+    return el('section', { className: 'card' }, out);
+  }
   const signIn = async () => { const { url } = await api('google/start', {}); if (state.local) location.href = url; else { window.open(url, '_blank', 'noopener'); $('#paste').hidden = false; } };
   const paste = el('div', { id: 'paste', hidden: true }, el('p', {}, 'אחרי האישור בגוגל ייפתח דף שלא נטען. מעתיקים את הכתובת שלו ומדביקים כאן:'), el('div', { className: 'row' }, el('input', { id: 'back', dir: 'ltr', className: 'grow', 'aria-label': 'הכתובת מגוגל', placeholder: 'http://127.0.0.1:4720/?state=…' }), btn('סיום', async () => { await api('google/finish', { url: $('#back').value }); toast('גוגל מחובר'); await refresh(true); }, 'primary')));
   if (ok) out.push(el('p', {}, 'חשבון: ', el('bdi', { dir: 'ltr' }, g.account.email)), el('div', { className: 'row' }, btn('ניתוק', async () => { if (confirm('לנתק את גוגל מהגשר?')) { await api('google/disconnect', {}); await refresh(true); } })));
   else if (g.client) out.push(el('p', {}, 'קובץ החיבור נשמר. נשאר להיכנס עם חשבון ה-Workspace ולסמן את כל ההרשאות.'), el('div', { className: 'row' }, btn('התחברות לגוגל', signIn, 'primary'), btn('החלפת קובץ', () => { $('#steps').hidden = false; })), paste);
   if (!ok) out.push(steps(!!g.client));
+  if (g.browser) out.push(el('p', { className: 'swap' }, 'אין Workspace? ', swap('browser', 'מעבר לחיבור עם חשבון רגיל')));
   return el('section', { className: 'card' }, out);
 }
 function steps(hidden) {
@@ -97,7 +107,7 @@ async function chats() {
 
 /* ---------- settings ---------- */
 function settings() {
-  const s = state.settings, g = state.google;
+  const s = state.settings, g = state.google, mine = g.mode === 'browser';
   const save = async (b, say) => { state.settings = await api('settings', b); if (say) toast('נשמר'); };
   const line = (key, title, hint) => el('div', { className: 'setting' }, el('div', {}, el('b', {}, title), el('span', { className: 'hint' }, hint)), flip(s[key], title, (v) => save({ [key]: v })));
   const my = el('input', { value: s.myName, id: 'my' }), mem = el('textarea', { value: s.members.join('\n'), rows: 3, dir: 'ltr', id: 'mem' }), robot = el('input', { type: 'file', accept: '.json,application/json', 'aria-label': 'מפתח האפליקציה' });
@@ -105,9 +115,10 @@ function settings() {
     el('section', { className: 'card' }, line('groups', 'קבוצות', 'להעביר הודעות מקבוצות'), line('privateChats', 'שיחות פרטיות', 'להעביר גם שיחות של אדם מול אדם'), line('namesInPrivate', 'שם הכותב גם בשיחה פרטית', 'כבוי: אנשים שכותבים איתך בפרטי יקבלו את ההודעה בלי השם שלך מעליה')),
     el('section', { className: 'card' },
       el('label', { className: 'field', htmlFor: 'my' }, el('b', {}, 'השם שלי'), el('span', { className: 'hint' }, 'מופיע מעל הודעות שכתבת. ריק: השם מוואטסאפ או מגוגל.'), my),
-      el('label', { className: 'field', htmlFor: 'mem' }, el('b', {}, 'מי עוד יהיה בכל מרחב'), el('span', { className: 'hint' }, 'כתובת בכל שורה, גם ‎@gmail.com. הם יראו את כל השיחות ויוכלו לענות בשם המספר שלך. חל על מרחבים שייפתחו מעכשיו.'), mem),
-      btn('שמירה', () => save({ myName: my.value, members: mem.value }, true), 'primary')),
-    el('section', { className: 'card' }, el('div', { className: 'cardhead' }, el('h2', {}, 'התראות לחשבון המחובר עצמו'), g.robot && el('span', { className: 'tag ok' }, 'פעיל')),
+      mine ? el('p', { className: 'hint' }, "כדי להוסיף אנשים למרחב, פותחים אותו בגוגל צ'אט ומוסיפים אותם שם. הם יראו את השיחה ויוכלו לענות בשם המספר שלך.") : el('label', { className: 'field', htmlFor: 'mem' }, el('b', {}, 'מי עוד יהיה בכל מרחב'), el('span', { className: 'hint' }, 'כתובת בכל שורה, גם ‎@gmail.com. הם יראו את כל השיחות ויוכלו לענות בשם המספר שלך. חל על מרחבים שייפתחו מעכשיו.'), mem),
+      btn('שמירה', () => save({ myName: my.value, ...(mine ? {} : { members: mem.value }) }, true), 'primary')),
+    el('section', { className: 'card' }, el('h2', {}, 'תיוג אנשים'), el('p', {}, "כותבים @ ואחריו את השם כפי שהוא מופיע בשיחה, למשל ‎@דנה כהן. אפשר גם שם פרטי, אם יש רק אחד כזה."), el('ul', {}, el('li', {}, "מהצ'אט: מתייג משתתף בקבוצת הוואטסאפ, גם לפי מספר טלפון."), el('li', {}, "מוואטסאפ: מתייג בצ'אט מי שכבר כתב באותו מרחב."))),
+    !mine && el('section', { className: 'card' }, el('div', { className: 'cardhead' }, el('h2', {}, 'התראות לחשבון המחובר עצמו'), g.robot && el('span', { className: 'tag ok' }, 'פעיל')),
       el('p', {}, "גוגל לא מתריעה על הודעות שהחשבון שלך שולח, והגשר כותב בשמו. מי שמקבל את ההודעות בחשבון אחר יקבל התראות כרגיל. כדי לקבל התראות גם בחשבון המחובר, מעלים מפתח JSON של Service account מאותו פרויקט, וההודעות יגיעו מהאפליקציה."),
       el('p', { className: 'hint' }, 'חל על מרחבים חדשים שאין בהם משתתפים מחוץ לארגון.'),
       el('div', { className: 'row' }, robot, btn('העלאת מפתח', async () => { await api('google/robot', { text: await pickFile(robot) }); toast('המפתח נשמר'); await refresh(true); }), g.robot && btn('הסרה', async () => { await api('google/robot', { text: '' }); await refresh(true); })))];

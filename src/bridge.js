@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { BufferJSON } from '@whiskeysockets/baileys';
 import { readContent } from './content.js';
 import { forChat, forWhatsApp, MAX_CHAT } from './media.js';
-import { bold, cleanName, fromChatText, snippet, split, toChatText } from './text.js';
+import { bold, cleanName, fromChatText, snippet, split, splitTags, toChatText } from './text.js';
 import { OWN_ID } from './google.js';
 
 const sha = (t) => createHash('sha1').update(t).digest('hex');
@@ -78,7 +78,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     let l = link(id); if (!l?.on_) return;
     const c = readContent(p.raw); if (!c) return;
     const author = p.fromMe ? settings().myName || wa.myName() || 'אני' : p.author || 'וואטסאפ';
-    for (const j of c.mentions || []) { const n = wa.nameOf([j]); if (n) c.text = c.text.replaceAll(`@${j.split('@')[0]}`, `@${n}`); }
+    for (const j of c.mentions || []) { const n = (wa.isMe(j) && gc.status().account?.name) || wa.nameOf([j]); if (n) c.text = c.text.replaceAll(`@${j.split('@')[0]}`, `@${n}`); }
     if (c.revoke || c.edit) {
       const rows = db.all('SELECT * FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, c.revoke || c.edit), first = rows[0];
       // only whoever wrote the message may change its copy
@@ -154,6 +154,8 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (buf) items.push(await forWhatsApp(buf, 'image/gif', 'gif.gif')); else text = [text, g.uri].filter(Boolean).join('\n');
     }
     if (!text && !items.length) return;
+    const mentions = [];
+    if (l.is_group && text.includes('@')) text = splitTags(text, await wa.members(id).catch(() => [])).map((t) => { if (!t.id) return t.text; if (!mentions.includes(t.id)) mentions.push(t.id); return `@${t.id.split('@')[0]}`; }).join('');
     const q = db.one('SELECT * FROM map WHERE chat_name=?', m.quotedMessageMetadata?.name || '') || (m.threadReply && db.one('SELECT * FROM map WHERE thread=? ORDER BY at LIMIT 1', m.thread?.name || '')) || null;
     let quoted = q ? { key: { remoteJid: id, id: q.wa_id, fromMe: !!q.from_me, ...(l.is_group && !q.from_me ? { participant: JSON.parse(q.author || '[]').at(-1) } : {}) }, message: { conversation: q.snippet || 'הודעה' } } : undefined;
     const out = [], body = [head, text].filter(Boolean).join('\n');
@@ -162,6 +164,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     items.forEach((it, i) => out.push(i === captioned ? { ...it.content, ...(body ? { caption: body } : {}) } : it.content));
     for (const [i, content] of out.entries()) {
       if (content.text === '') continue;
+      if (mentions.length && (content.text ?? content.caption)) content.mentions = mentions;
       const mid = waId(`${m.name}|${i}`);
       if (p2done.has(mid)) continue;
       // recorded before sending, so the echo that comes back from WhatsApp is recognised
@@ -229,8 +232,8 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
         const byName = new Map(links.map((l) => [l.space, l]));
         for (const s of await gc.spaces()) if (s.lastActiveTime) { hasActivity = true; const l = byName.get(s.name); if (l && s.lastActiveTime > l.cursor) due.set(l.space, l); }
       }
-      for (const l of links) if (now() - l.last_at < 15 * MIN && due.size < 30) due.set(l.space, l);
-      for (let i = 0, n = hasActivity ? 5 : 20; i < Math.min(n, links.length); i++) { cold = (cold + 1) % links.length; due.set(links[cold].space, links[cold]); }
+      if (!gc.changesOnly) for (const l of links) if (now() - l.last_at < 15 * MIN && due.size < 30) due.set(l.space, l);
+      for (let i = 0, n = gc.changesOnly ? 0 : hasActivity ? 5 : 20; i < Math.min(n, links.length); i++) { cold = (cold + 1) % links.length; due.set(links[cold].space, links[cold]); }
       const list = [...due.values()];
       await Promise.all(Array.from({ length: 6 }, async () => {
         for (let l; (l = list.shift());) await pollSpace(link(l.wa)).catch((e) => {

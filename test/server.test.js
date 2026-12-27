@@ -47,3 +47,15 @@ test('settings are checked', async () => {
     assert.deepEqual((await (await post(`${s.url}/api/settings`, { members: 'A@gmail.com\nb@x.co, a@gmail.com', namesInPrivate: false })).json()).members, ['a@gmail.com', 'b@x.co']);
   } finally { await s.close(); }
 });
+test('either google connection can be chosen, and the browser one never in server mode', async () => {
+  let paused = 0; const gmailFactory = () => ({ changesOnly: true, configured: () => false, ready: () => false, status: () => ({ available: true, connected: false }), async pause() { paused++; }, async stop() {}, async signIn() {}, finishSignIn() {} });
+  const mode = async (s, h = {}) => (await (await fetch(`${s.url}/api/state`, { headers: h })).json()).google.mode;
+  const s = await boot({ gmailFactory }); try {
+    assert.equal(await mode(s), 'browser'); await post(`${s.url}/api/google/mode`, { mode: 'official' }); assert.equal(await mode(s), 'official'); assert.equal(paused, 1);
+    assert.equal((await post(`${s.url}/api/google/mode`, { mode: 'x' })).status, 400);
+  } finally { await s.close(); }
+  const r = await boot({ gmailFactory, host: '0.0.0.0', password: 'long-enough-pw' }); try {
+    const cookie = (await post(`${r.url}/api/login`, { password: 'long-enough-pw' })).headers.get('set-cookie').split(';')[0];
+    assert.equal(await mode(r, { cookie }), 'official'); assert.equal((await post(`${r.url}/api/google/signin`, {}, { cookie })).status, 400);
+  } finally { await r.close(); }
+});
