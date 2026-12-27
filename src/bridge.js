@@ -53,6 +53,12 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     return !!added;
   }
 
+  /** A group I was just added to gets its space right away, before anyone writes. */
+  function fromGroup({ id, name }) {
+    if (!active() || !settings().groups || link(id)) return false;
+    ensure(id, name, true); enqueue('wa2gc', id, `open|${id}`, { open: true }); run('wa2gc', id); return true;
+  }
+
   async function openSpace(l) {
     const s = settings(), domain = gc.status().account?.domain || '';
     const members = s.members.filter((e) => e !== gc.status().account?.email), outside = members.some((e) => !e.endsWith(`@${domain}`));
@@ -76,6 +82,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
 
   async function toChat(id, p) {
     let l = link(id); if (!l?.on_) return;
+    if (p.open) { if (!l.space) await openSpace(l); return; }
     const c = readContent(p.raw); if (!c) return;
     const author = p.fromMe ? settings().myName || wa.myName() || 'אני' : p.author || 'וואטסאפ';
     for (const j of c.mentions || []) { const n = (wa.isMe(j) && gc.status().account?.name) || wa.nameOf([j]); if (n) c.text = c.text.replaceAll(`@${j.split('@')[0]}`, `@${n}`); }
@@ -246,7 +253,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   }
 
   return {
-    fromWhatsApp, tick,
+    fromWhatsApp, fromGroup, tick,
     start() { timer = setInterval(() => tick(), 3000); },
     stop() { clearInterval(timer); return Promise.allSettled([...running.values()]); },
     async idle() { while (running.size) await Promise.allSettled([...running.values()]); },

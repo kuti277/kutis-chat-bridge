@@ -76,7 +76,7 @@ function home() {
   const s = state;
   return [
     el('h1', {}, "וואטסאפ וגוגל צ'אט, הודעה מול הודעה"),
-    el('p', { className: 'lead' }, "כל שיחה וקבוצה בוואטסאפ מקבלת מרחב משלה בצ'אט כשמגיעה בה הודעה חדשה. מה שכותבים במרחב נשלח לוואטסאפ, עם שם הכותב."),
+    el('p', { className: 'lead' }, "כל שיחה וקבוצה בוואטסאפ מקבלת מרחב משלה בצ'אט כשמגיעה בה הודעה חדשה. קבוצה שמצרפים אותך אליה נפתחת מיד. מה שכותבים במרחב נשלח לוואטסאפ, עם שם הכותב."),
     s.problem && el('div', { className: 'alert' }, s.problem),
     el('div', { className: 'pair' }, waCard(), googleCard()),
     el('section', { className: 'card counts' }, el('div', {}, el('b', {}, String(s.today.wa2gc || 0)), el('span', {}, "עברו היום לצ'אט")), el('div', {}, el('b', {}, String(s.today.gc2wa || 0)), el('span', {}, 'עברו היום לוואטסאפ')), el('div', {}, el('b', {}, String(s.waiting)), el('span', {}, 'ממתינות')), el('div', {}, el('b', {}, String(s.chats)), el('span', {}, 'מרחבים פתוחים'))),

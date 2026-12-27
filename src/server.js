@@ -30,7 +30,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   db.cleanup(); const timer = setInterval(db.cleanup, 3_600_000); timer.unref();
 
   let bridge;
-  const wa = waFactory({ db, file: join(data, 'wa-session.db'), onMessage: (m) => bridge.fromWhatsApp(m), onOpen: () => bridge.tick() });
+  const wa = waFactory({ db, file: join(data, 'wa-session.db'), onMessage: (m) => bridge.fromWhatsApp(m), onGroup: (g) => bridge.fromGroup(g), onOpen: () => bridge.tick() });
   const official = createGoogle({ db, ...(googleFetch ? { fetch: googleFetch } : {}) }), gmail = gmailFactory({ db, dir: data });
   // two ways into Google Chat: a separate browser signed in to any account, or the official connection of a Workspace account
   const mode = () => db.get('g_mode') || (db.get('g_token') || !local || !gmail.status().available ? 'official' : 'browser');
