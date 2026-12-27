@@ -8,9 +8,9 @@ export const phoneOf = (...jids) => { const j = jids.find((x) => x?.endsWith('@s
 const CHAT = /@(s\.whatsapp\.net|lid|g\.us)$/;
 
 /** WhatsApp Web connection to a scanned number (not an official Meta product). */
-export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () => {}, socket = makeWASocket }) {
+export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () => {}, socket = makeWASocket, askTime = 40_000 }) {
   let sock = null, auth = null, state = 'off', qr = '', me = '', mine = [], detail = '';
-  const groups = new Map();
+  const groups = new Map(), asking = new Set();
   const wipe = () => { for (const s of ['', '-wal', '-shm']) rmSync(file + s, { force: true }); };
   const person = (id, name, saved) => { if (id && name) db.run('INSERT INTO people VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, saved=excluded.saved WHERE excluded.saved>=saved', plainJid(id), name, saved ? 1 : 0); };
   const contacts = (list) => { for (const c of list) for (const id of [c.id, c.lid, c.phoneNumber]) { person(id, c.name, true); person(id, c.notify || c.verifiedName, false); } };
@@ -53,7 +53,7 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
         }
       }));
       s.ev.on('contacts.upsert', live(contacts)); s.ev.on('contacts.update', live(contacts));
-      s.ev.on('messaging-history.set', live((h) => contacts(h.contacts || [])));
+      s.ev.on('messaging-history.set', live((h) => { contacts(h.contacts || []); for (const f of [...asking]) f(h); }));
       const forget = (id) => groups.delete(id);
       s.ev.on('groups.update', live((l) => l.forEach((g) => forget(g.id))));
       s.ev.on('groups.upsert', live(async (l) => { for (const g of l) await joined(g.id); }));
@@ -87,16 +87,54 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
     const k = m.key, jid = k?.remoteJid;
     if (!m.message || !jid || !CHAT.test(jid)) return;
     const at = Number(m.messageTimestamp || 0) * 1000, since = db.get('wa_since');
-    if (!since || at < since - 5000) return; // history from before the bridge was connected
+    if (!since || at < since - 5000) return; // from before the bridge was connected: asked for separately, chat by chat
+    await onMessage(await describe(m));
+  }
+  async function describe(m) {
+    const k = m.key, jid = k.remoteJid, at = Number(m.messageTimestamp || 0) * 1000;
     const isGroup = jid.endsWith('@g.us'), ids = (isGroup ? [jid] : [k.remoteJidAlt, jid]).filter((x) => x && CHAT.test(x)).map(plainJid).sort((a, b) => a.endsWith('@lid') - b.endsWith('@lid'));
-    const authors = (isGroup ? [k.participantAlt, k.participant] : ids).filter(Boolean).map(plainJid);
+    const authors = (isGroup ? [k.participantAlt, k.participant || m.participant] : ids).filter(Boolean).map(plainJid);
     if (!k.fromMe && m.pushName) for (const a of authors) person(a, m.pushName, false);
     const chatName = isGroup ? await group(jid).then((g) => g.subject, () => '') : nameOf(ids, k.fromMe ? '' : m.pushName);
-    await onMessage({ ids, id: k.id, fromMe: !!k.fromMe, authors, author: k.fromMe ? '' : nameOf(authors, m.pushName), isGroup, chatName: chatName || (isGroup ? 'קבוצה' : 'שיחה'), at, raw: { key: k, message: m.message, messageTimestamp: m.messageTimestamp } });
+    return { ids, id: k.id, fromMe: !!k.fromMe, authors, author: k.fromMe ? '' : nameOf(authors, m.pushName), isGroup, chatName: chatName || (isGroup ? 'קבוצה' : 'שיחה'), at, raw: { key: k, message: m.message, messageTimestamp: m.messageTimestamp } };
+  }
+
+  /** One request to the phone for what came before a message. null when it did not answer. */
+  function ask(jid, from) {
+    return new Promise((ok) => {
+      let id = ''; const early = [];
+      const end = (v) => { clearTimeout(t); asking.delete(on); ok(v); };
+      const on = (h) => {
+        if (id && h.peerDataRequestSessionId === id) return end(h.messages || []);
+        const list = (h.messages || []).filter((m) => plainJid(m.key?.remoteJid) === plainJid(jid)); if (list.length) return end(list);
+        if (!id) early.push(h); return undefined;
+      };
+      const t = setTimeout(() => end(null), askTime); asking.add(on);
+      sock.fetchMessageHistory(50, { remoteJid: jid, id: from.id, fromMe: from.fromMe }, from.at).then((x) => { id = x; early.forEach(on); }, () => end(null));
+    });
+  }
+  /** The last messages before `anchor`, oldest first. They come from the phone, so it has to be online. */
+  async function history(jids, anchor, count) {
+    if (state !== 'open') throw new Error('הוואטסאפ לא מחובר');
+    const got = new Map(); let from = anchor, answered = false, chat = '';
+    for (let i = 0; i < 8 && got.size < count; i++) {
+      let list = null; for (const j of chat ? [chat] : [...new Set(jids)]) { list = await ask(j, from); if (list) { chat = j; break; } }
+      if (!list) break; answered = true;
+      const sorted = list.filter((m) => m.key?.id && m.key.id !== anchor.id).sort((a, b) => Number(a.messageTimestamp) - Number(b.messageTimestamp)), first = sorted[0];
+      if (!first || first.key.id === from.id || Number(first.messageTimestamp) * 1000 > from.at + 60_000) break; // nothing older is left
+      for (const m of sorted) if (m.message && Number(m.messageTimestamp) * 1000 <= anchor.at + 60_000) got.set(m.key.id, m);
+      from = { id: first.key.id, fromMe: !!first.key.fromMe, at: Number(first.messageTimestamp) * 1000 };
+    }
+    if (!answered) throw new Error('הטלפון לא מסר את ההודעות הקודמות');
+    const out = [];
+    for (const m of [...got.values()].sort((a, b) => Number(a.messageTimestamp) - Number(b.messageTimestamp)).slice(-count)) {
+      out.push({ ...await describe(m), reactions: (m.reactions || []).filter((r) => r.text).map((r) => ({ text: r.text, name: r.key?.fromMe ? '' : nameOf([r.key?.participantAlt, r.key?.participant || r.key?.remoteJid]) })) });
+    }
+    return out;
   }
 
   return {
-    connect, stop, nameOf,
+    connect, stop, nameOf, history,
     status: () => ({ state, qr, me, detail }),
     ready: () => state === 'open',
     myName: () => sock?.user?.name || '',

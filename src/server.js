@@ -21,7 +21,7 @@ const HOME = process.env.KUTIS_HOME || join(homedir(), 'KUTIS-Chat-Bridge');
 const VERSION = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
-const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, myName: '', members: [] };
+const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, history: true, myName: '', members: [] };
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
 
 export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail } = {}) {
@@ -75,7 +75,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     }),
     'POST settings': (b) => {
       const s = { ...settings };
-      for (const k of ['active', 'groups', 'privateChats', 'namesInPrivate']) if (k in b) s[k] = !!b[k];
+      for (const k of ['active', 'groups', 'privateChats', 'namesInPrivate', 'history']) if (k in b) s[k] = !!b[k];
       if ('myName' in b) s.myName = cleanName(b.myName);
       if ('members' in b) {
         const list = [...new Set(String(b.members).split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))], wrong = list.find((x) => !/^[\w.+-]+@[\w-]+(\.[\w-]+)+$/.test(x));

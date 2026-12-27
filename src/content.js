@@ -6,7 +6,7 @@ const REVOKE = 0, EDIT = 14;
 const num = (v) => Number(v || 0);
 const phoneOfVcard = (v) => /waid=(\d+)/.exec(v || '')?.[1] || /TEL[^:]*:([+\d][\d\s-]+)/.exec(v || '')?.[1]?.trim() || '';
 
-/** Turns a raw WhatsApp message into { text, media, quote, edit, revoke, viewOnce, mentions }, or null when there is nothing to carry over. */
+/** Turns a raw WhatsApp message into { text, media, quote, edit, revoke, react, viewOnce, mentions }, or null when there is nothing to carry over. */
 export function readContent(raw) {
   if (raw.key?.isViewOnce || /viewOnce/.test(Object.keys(raw.message || {}).join())) return { text: '👁 נשלחה מדיה לצפייה חד־פעמית. אפשר לפתוח אותה רק בטלפון.' };
   const c = normalizeMessageContent(raw.message);
@@ -17,6 +17,7 @@ export function readContent(raw) {
     if (num(p.type) === EDIT && p.key?.id && p.editedMessage) { const n = readContent({ message: p.editedMessage }); return n?.text ? { edit: p.key.id, text: n.text, mentions: n.mentions } : null; }
     return null;
   }
+  if (c.reactionMessage) return c.reactionMessage.text && c.reactionMessage.key?.id ? { react: c.reactionMessage.key.id, text: c.reactionMessage.text } : null; // an empty one takes a reaction back
   const type = Object.keys(c).find((k) => c[k] != null && !SILENT.has(k));
   if (!type) return null;
   const x = c[type], ctx = x?.contextInfo;

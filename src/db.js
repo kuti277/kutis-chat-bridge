@@ -19,6 +19,7 @@ export function openDb(file) {
     CREATE TABLE IF NOT EXISTS members(space TEXT, id TEXT, name TEXT, email TEXT, PRIMARY KEY(space, id));
     CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at INTEGER, level TEXT, what TEXT, detail TEXT);
   `);
+  if (!db.prepare('PRAGMA table_info(links)').all().some((c) => c.name === 'hist')) db.exec('ALTER TABLE links ADD COLUMN hist INTEGER DEFAULT 0'); // earlier messages were already asked for
   const cache = new Map();
   const q = (sql) => cache.get(sql) || (cache.set(sql, db.prepare(sql)), cache.get(sql));
   const one = (sql, ...a) => q(sql).get(...a);

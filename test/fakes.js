@@ -69,6 +69,6 @@ export function fakeWa() {
     ready: () => w.online, myName: () => 'קותיס', nameOf: (ids) => ids.map((i) => w.names[i]).find(Boolean) || '', isMe: (id) => id === '972500000000@s.whatsapp.net', members: async () => w.people || [],
     async send(jid, content, opt) { if (w.sendFail) { const e = w.sendFail; w.sendFail = null; throw e; } w.sent.push({ jid, content, ...opt }); },
     async download(raw) { const f = w.files.get(raw.key.id); if (!f) throw Object.assign(new Error('gone'), { statusCode: 410 }); return f; },
-    status: () => ({ state: 'open', qr: '', me: '972500000000', detail: '' }), connect() {}, async stop() {}, async logout() {}, async groups() { return []; }, async lookup() { return null; },
+    status: () => ({ state: 'open', qr: '', me: '972500000000', detail: '' }), connect() {}, async stop() {}, async logout() {}, async groups() { return []; }, async lookup() { return null; }, async history(jids, anchor, count) { w.asked = [...w.asked || [], { jids, anchor, count }]; if (!w.past) throw new Error('phone is off'); return w.past; },
   });
 }

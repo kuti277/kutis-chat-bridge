@@ -9,6 +9,7 @@ const sha = (t) => createHash('sha1').update(t).digest('hex');
 const uuid = (t) => { const h = sha(t); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`; };
 const waId = (t) => `3EB0${sha(t).slice(0, 18).toUpperCase()}`;
 const chatId = (wa, id, n) => `${OWN_ID}${sha(`${wa}|${id}`).slice(0, 32)}-${n}`;
+const HISTORY = 100, date = (ms) => new Date(ms).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 const DAY = 86_400_000, GIVE_UP = 3 * DAY, MIN = 60_000;
 
 /**
@@ -17,7 +18,7 @@ const DAY = 86_400_000, GIVE_UP = 3 * DAY, MIN = 60_000;
  */
 export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900 }) {
   const running = new Map(), locks = new Map(), retry = new Map();
-  let problem = '', timer = null, ticking = false, lastList = 0, cold = 0, hasActivity = false, waNext = 0;
+  let filled = false, problem = '', timer = null, ticking = false, lastList = 0, cold = 0, hasActivity = false, waNext = 0;
   const link = (id) => db.one('SELECT * FROM links WHERE wa=?', id);
   const active = () => settings().active && gc.configured();
 
@@ -44,13 +45,41 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     const c = readContent(m.raw); if (!c) return false;
     const id = resolve(m.ids), l = ensure(id, m.chatName, m.isGroup);
     if (!l.on_) return false;
-    const change = c.revoke || c.edit;
+    const change = c.revoke || c.edit || c.react;
     if (!l.space && change) return false;
     const key = c.edit ? `edit|${id}|${c.edit}|${sha(c.text)}` : `wa|${id}|${m.id}`;
     const added = enqueue('wa2gc', id, key, { id: m.id, fromMe: m.fromMe, authors: m.authors, author: m.author, at: m.at, raw: m.raw });
     db.run('UPDATE links SET last_at=? WHERE wa=?', now(), id);
     if (added) run('wa2gc', id);
+    if (added && !change) askHistory(l, { jid: m.raw.key.remoteJid, id: m.id, fromMe: m.fromMe, at: m.at });
     return !!added;
+  }
+
+  /* ---------- what was said before the bridge ---------- */
+  function askHistory(l, anchor) {
+    if (l.hist || !settings().history) return;
+    db.run('UPDATE links SET hist=1 WHERE wa=?', l.wa); enqueue('hist', l.wa, `hist|${l.wa}`, { anchor });
+  }
+  /** Earlier messages wait in a line of their own, so new ones always go first. Chat cannot back-date a message, so each carries its date. */
+  async function toHistory(id, p) {
+    const l = link(id); if (!l?.on_) return;
+    if (!l.space) throw Object.assign(new Error('המרחב עוד לא נפתח'), { wait: 5000, early: true });
+    if (p.anchor) {
+      let list; try { list = await wa.history([p.anchor.jid, id, ...db.all('SELECT id FROM alias WHERE wa=?', id).map((r) => r.id)], p.anchor, HISTORY); } catch (e) { throw Object.assign(e, { permanent: p.tries >= 8, wait: Math.min(360, 10 * 2 ** p.tries) * MIN }); }
+      list = list.filter((m) => { const c = readContent(m.raw); return c && !c.revoke && !c.edit && !c.react && !db.one('SELECT 1 FROM map WHERE wa=? AND wa_id=?', id, m.id) && !db.one('SELECT 1 FROM sent WHERE wa_id=?', m.id); });
+      db.log('info', 'הודעות קודמות', `${l.name}: ${list.length}`); if (!list.length) return;
+      db.tx(() => {
+        enqueue('hist', id, `hist1|${id}`, { note: `⏪ ${list.length === 1 ? 'הודעה קודמת אחת' : `${list.length} הודעות קודמות`} מוואטסאפ, מהישנה לחדשה` });
+        for (const m of list) enqueue('hist', id, `wa|${id}|${m.id}`, { id: m.id, fromMe: m.fromMe, authors: m.authors, author: m.author, at: m.at, raw: m.raw, past: true, reactions: m.reactions });
+        enqueue('hist', id, `hist2|${id}`, { note: '⏩ סוף ההודעות הקודמות' });
+      });
+      return;
+    }
+    if (p.note) { // remembered as the bridge's own, or it would be read back and sent to WhatsApp
+      await withLock(l.space, async () => { const r = await gc.post(l.space, { id: chatId(id, p.note, 'h'), text: p.note, asBot: !!l.as_bot }); db.run("INSERT OR REPLACE INTO map VALUES(?,?,'',1,'[]',?,?,?,?)", r.name, id, p.note, r.thread?.name || '', l.as_bot ? 1 : 0, now()); });
+      return;
+    }
+    await toChat(id, p);
   }
 
   /** A group I was just added to gets its space right away, before anyone writes. */
@@ -84,7 +113,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     let l = link(id); if (!l?.on_) return;
     if (p.open) { if (!l.space) await openSpace(l); return; }
     const c = readContent(p.raw); if (!c) return;
-    const author = p.fromMe ? settings().myName || wa.myName() || 'אני' : p.author || 'וואטסאפ';
+    const author = (p.fromMe ? settings().myName || wa.myName() || 'אני' : p.author || 'וואטסאפ') + (p.past ? ` · ${date(p.at)}` : '');
     for (const j of c.mentions || []) { const n = (wa.isMe(j) && gc.status().account?.name) || wa.nameOf([j]); if (n) c.text = c.text.replaceAll(`@${j.split('@')[0]}`, `@${n}`); }
     if (c.revoke || c.edit) {
       const rows = db.all('SELECT * FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, c.revoke || c.edit), first = rows[0];
@@ -93,6 +122,11 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (c.revoke) { for (const r of rows) { await gc.remove(r.chat_name, !!r.as_bot).catch((e) => { if (e.status !== 404) throw e; }); db.run('DELETE FROM map WHERE chat_name=?', r.chat_name); } return; }
       await gc.patch(first.chat_name, split(toChatText({ author, text: `${c.text}\n_(נערך)_` }))[0], !!first.as_bot); return;
     }
+    if (c.react) {
+      const r = db.one('SELECT snippet, author FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, c.react); if (!l.space) return;
+      if (r) c.quote = { id: c.react, jid: JSON.parse(r.author || '[]').at(-1) || '', text: r.snippet }; else c.text += ' (תגובה להודעה קודמת)';
+    }
+    if (p.reactions?.length) c.text = [c.text, `_תגובות: ${p.reactions.map((r) => `${r.text} ${cleanName(r.name) || 'אני'}`).join(', ')}_`].filter(Boolean).join('\n');
     if (!l.space) l = await openSpace(l);
     if (c.quote) {
       const q = db.one('SELECT from_me FROM map WHERE wa=? AND wa_id=?', id, c.quote.id);
@@ -164,7 +198,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     const mentions = [];
     if (l.is_group && text.includes('@')) text = splitTags(text, await wa.members(id).catch(() => [])).map((t) => { if (!t.id) return t.text; if (!mentions.includes(t.id)) mentions.push(t.id); return `@${t.id.split('@')[0]}`; }).join('');
     const q = db.one('SELECT * FROM map WHERE chat_name=?', m.quotedMessageMetadata?.name || '') || (m.threadReply && db.one('SELECT * FROM map WHERE thread=? ORDER BY at LIMIT 1', m.thread?.name || '')) || null;
-    let quoted = q ? { key: { remoteJid: id, id: q.wa_id, fromMe: !!q.from_me, ...(l.is_group && !q.from_me ? { participant: JSON.parse(q.author || '[]').at(-1) } : {}) }, message: { conversation: q.snippet || 'הודעה' } } : undefined;
+    let quoted = q?.wa_id ? { key: { remoteJid: id, id: q.wa_id, fromMe: !!q.from_me, ...(l.is_group && !q.from_me ? { participant: JSON.parse(q.author || '[]').at(-1) } : {}) }, message: { conversation: q.snippet || 'הודעה' } } : undefined;
     const out = [], body = [head, text].filter(Boolean).join('\n');
     const captioned = items.findIndex((i) => !i.solo);
     if (captioned < 0) out.push({ text: text || !items.length ? body : head ? `${items[0].solo} מאת ${head}` : '' });
@@ -193,10 +227,11 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   }
 
   /* ---------- queue ---------- */
-  const up = { wa2gc: () => gc.ready(), gc2wa: () => wa.ready() && gc.ready() };
+  const up = { wa2gc: () => gc.ready(), hist: () => wa.ready() && gc.ready(), gc2wa: () => wa.ready() && gc.ready() };
   function run(dir, id) {
     const lane = `${dir}|${id}`; if (running.has(lane)) return running.get(lane);
-    if (running.size >= 6) return null; // the timer picks it up again
+    const old = [...running.keys()].filter((k) => k.startsWith('hist|')).length;
+    if (dir === 'hist' ? old : running.size - old >= 6) return null; // the timer picks it up again
     const p = (async () => {
       for (;;) {
         if (!settings().active || !up[dir]()) return;
@@ -204,19 +239,19 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
         if (!j || j.next_at > now()) return;
         const payload = JSON.parse(j.payload, BufferJSON.reviver); payload.tries = j.tries;
         try {
-          await (dir === 'wa2gc' ? toChat : toWhatsApp)(id, payload);
+          await { wa2gc: toChat, gc2wa: toWhatsApp, hist: toHistory }[dir](id, payload);
           db.run('UPDATE jobs SET done=1, payload=NULL, error=NULL WHERE id=?', j.id);
         } catch (e) {
           if (!up[dir]()) return; // went offline in the middle: not the message's fault
           const l = link(id);
-          if (dir === 'wa2gc' && e.status === 404 && l?.space && !(await gc.exists(l.space).catch(() => true))) {
+          if (dir !== 'gc2wa' && e.status === 404 && l?.space && !(await gc.exists(l.space).catch(() => true))) {
             db.run('UPDATE links SET space=NULL, gen=gen+1 WHERE wa=?', id); db.log('info', 'מרחב נמחק', `${l.name}: ייפתח מרחב חדש`); e.permanent = false;
           }
-          if (dir === 'wa2gc' && l?.as_bot && l.space && (e.status === 403 || e.status === 404)) { db.run('UPDATE links SET as_bot=0 WHERE wa=?', id); e.permanent = false; } // the app was removed: go on as the user
+          if (dir !== 'gc2wa' && l?.as_bot && l.space && (e.status === 403 || e.status === 404)) { db.run('UPDATE links SET as_bot=0 WHERE wa=?', id); e.permanent = false; } // the app was removed: go on as the user
           if (e.status === 403) e.permanent = false; // an access problem of the whole space, not of this message
-          if (e.permanent || now() - j.at > GIVE_UP) { db.run('UPDATE jobs SET done=1, payload=NULL, error=? WHERE id=?', e.message, j.id); db.log('error', dir === 'wa2gc' ? 'לא עבר לצ\'אט' : 'לא עבר לוואטסאפ', `${l?.name || ''}: ${e.message}`); } else {
-            db.run('UPDATE jobs SET tries=tries+1, next_at=?, error=? WHERE id=?', now() + Math.min(5 * MIN, 2000 * 2 ** j.tries), e.message, j.id);
-            if (retry.get(lane) !== e.message) { retry.set(lane, e.message); db.log('error', 'ניסיון חוזר', `${l?.name || ''}: ${e.message}`); }
+          if (e.permanent || now() - j.at > GIVE_UP) { db.run('UPDATE jobs SET done=1, payload=NULL, error=? WHERE id=?', e.message, j.id); db.log('error', dir === 'gc2wa' ? 'לא עבר לוואטסאפ' : 'לא עבר לצ\'אט', `${l?.name || ''}: ${e.message}`); } else {
+            db.run('UPDATE jobs SET tries=tries+?, next_at=?, error=? WHERE id=?', e.early ? 0 : 1, now() + (e.wait ?? Math.min(5 * MIN, 2000 * 2 ** j.tries)), e.message, j.id);
+            if (!e.early && retry.get(lane) !== e.message) { retry.set(lane, e.message); db.log('error', 'ניסיון חוזר', `${l?.name || ''}: ${e.message}`); }
             return;
           }
         }
@@ -232,6 +267,10 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (!active()) return;
       for (const r of db.all('SELECT DISTINCT dir, wa FROM jobs WHERE done=0 AND next_at<=?', now())) run(r.dir, r.wa);
       if (!gc.ready()) return;
+      if (!filled && settings().history && wa.ready()) { // chats opened before this version, or before the switch was turned on
+        filled = true;
+        for (const l of db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 AND hist=0')) { const m = db.one('SELECT wa_id, from_me, at FROM map WHERE wa=? ORDER BY at LIMIT 1', l.wa); if (m) askHistory(l, { jid: l.wa, id: m.wa_id, fromMe: !!m.from_me, at: m.at }); }
+      }
       const links = db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 ORDER BY last_at DESC'); if (!links.length) return;
       const due = new Map();
       if (now() - lastList > 6000) {

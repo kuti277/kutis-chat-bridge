@@ -10,7 +10,7 @@ const PN = '972501112222@s.whatsapp.net', LID = '55555@lid', GROUP = '12036@g.us
 function rig(over = {}) {
   const db = openDb(':memory:'), g = fakeGoogle(), wa = fakeWa(); let shift = 0, n = 0;
   db.set('g_client', { id: 'c', secret: 's' }); db.set('g_token', 'r'); db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'אני בגוגל' });
-  const settings = { active: true, groups: true, privateChats: true, namesInPrivate: true, myName: '', members: [], ...over };
+  const settings = { active: true, groups: true, privateChats: true, namesInPrivate: true, history: false, myName: '', members: [], ...over };
   const gc = createGoogle({ db, fetch: g.fetch, gap: over.gap ?? 0 });
   const make = () => createBridge({ db, wa, gc, settings: () => settings, now: () => Date.now() + shift, pause: 0 });
   const r = { db, g, wa, gc, settings, bridge: make(), restart() { r.bridge = make(); }, later(ms) { shift += ms; } };
