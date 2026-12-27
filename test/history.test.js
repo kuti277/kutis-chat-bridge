@@ -45,13 +45,14 @@ test('a reaction arrives with its writer and the message it answers; taking it b
   assert.deepEqual(r.texts().slice(1), ['*דנה*\n> יוסי: שלום\n❤️', '*דנה*\n😂 (תגובה להודעה קודמת)']);
 });
 test('the phone is asked page by page, under either id of the chat, and silence is an error', async () => {
-  const ev = new EventEmitter(), asked = [], T = Math.floor(OLD / 1000), all = Array.from({ length: 70 }, (_, i) => ({ key: { id: `H${i}`, remoteJid: '55@lid', fromMe: i % 2 === 0 }, messageTimestamp: T + i, message: { conversation: `t${i}` } })); let mute = false;
+  const ev = new EventEmitter(), asked = [], T = Math.floor(OLD / 1000), all = Array.from({ length: 70 }, (_, i) => ({ key: { id: `H${i}`, remoteJid: '55@lid', fromMe: i % 2 === 0 }, messageTimestamp: T + i, message: { conversation: `t${i}` } })); let mute = false, silent = false;
   const socket = () => ({ ev, user: { id: '972500000000:3@s.whatsapp.net' }, connect: async () => {}, disconnect: async () => {}, groupFetchAllParticipating: async () => ({}),
-    async fetchMessageHistory(n, key, at) { asked.push([key.remoteJid, key.id]); assert.ok(at > 1e12); if (!mute && key.remoteJid === '55@lid') { const end = key.id === 'NOW' ? all.length : all.findIndex((m) => m.key.id === key.id); setTimeout(() => ev.emit('messaging-history.set', { messages: all.slice(Math.max(0, end - n), end).reverse(), peerDataRequestSessionId: `s${asked.length}` }), 5); } return `s${asked.length}`; } });
+    async fetchMessageHistory(n, key, at) { asked.push([key.remoteJid, key.id]); assert.ok(at > 1e12); if (silent && key.remoteJid === PN) setTimeout(() => ev.emit('messaging-history.set', { messages: [], peerDataRequestSessionId: 's1' }), 5); if (!mute && key.remoteJid === '55@lid') { const end = key.id === 'NOW' ? all.length : all.findIndex((m) => m.key.id === key.id); setTimeout(() => ev.emit('messaging-history.set', { messages: all.slice(Math.max(0, end - n), end).reverse(), peerDataRequestSessionId: `s${asked.length}` }), 5); } return `s${asked.length}`; } });
   const wa = createWa({ db: openDb(':memory:'), file: join(mkdtempSync(join(tmpdir(), 'kcb-h-')), 's.db'), socket, askTime: 60, onMessage() {} });
   await wa.connect(); ev.emit('connection.update', { connection: 'open' }); await new Promise((r) => { setTimeout(r, 40); });
   const now = { id: 'NOW', fromMe: false, at: (T + 500) * 1000 }, got = await wa.history([PN, '55@lid'], now, 100);
   assert.equal(got.length, 70); assert.deepEqual([got[0].id, got[69].id, got[0].at, got[0].fromMe], ['H0', 'H69', T * 1000, true]); assert.deepEqual(asked.slice(0, 3), [[PN, 'NOW'], ['55@lid', 'NOW'], ['55@lid', 'H20']]);
   assert.equal((await wa.history(['55@lid'], now, 30)).length, 30);
+  silent = true; asked.length = 0; assert.equal((await wa.history([PN, '55@lid'], now, 30)).length, 30); assert.equal(asked[1][0], '55@lid'); // "nothing" under one id is not the last word
   mute = true; await assert.rejects(wa.history(['55@lid'], now, 100), /הטלפון/); await wa.stop();
 });

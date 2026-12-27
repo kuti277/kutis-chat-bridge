@@ -118,7 +118,8 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
     if (state !== 'open') throw new Error('הוואטסאפ לא מחובר');
     const got = new Map(); let from = anchor, answered = false, chat = '';
     for (let i = 0; i < 8 && got.size < count; i++) {
-      let list = null; for (const j of chat ? [chat] : [...new Set(jids)]) { list = await ask(j, from); if (list) { chat = j; break; } }
+      let list = null; // the phone keeps a chat under one of its ids and answers "nothing" about the others
+      for (const j of chat ? [chat] : [...new Set(jids)]) { const r = await ask(j, from); if (r) list = r; if (r?.length) { chat = j; break; } }
       if (!list) break; answered = true;
       const sorted = list.filter((m) => m.key?.id && m.key.id !== anchor.id).sort((a, b) => Number(a.messageTimestamp) - Number(b.messageTimestamp)), first = sorted[0];
       if (!first || first.key.id === from.id || Number(first.messageTimestamp) * 1000 > from.at + 60_000) break; // nothing older is left
@@ -146,7 +147,7 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
         return { id: ids[0], names: [nameOf(ids), phone, phone && `+${phone}`, phone.startsWith('972') && `0${phone.slice(3)}`].filter(Boolean) };
       }).filter((p) => !mine.includes(p.id));
     },
-    async groups() { await loadGroups(); return [...groups.values()].map((g) => ({ id: g.id, name: g.subject || 'קבוצה', size: g.participants?.length || 0 })); },
+    async groups() { await loadGroups(); return [...groups.values()].filter((g) => !g.isCommunity).map((g) => ({ id: g.id, name: g.subject || 'קבוצה', size: g.participants?.length || 0 })); },
     async lookup(phone) { const [r] = await sock.onWhatsApp(phone); return r?.exists ? plainJid(r.jid) : null; },
     async logout() { const s = sock; if (s && state === 'open') await s.logout().catch(() => {}); await stop(); wipe(); db.set('wa_linked', false); db.del('wa_since'); db.del('wa_groups'); detail = ''; me = ''; },
     async send(jid, content, { id, quoted }) { if (state !== 'open') throw new Error('הוואטסאפ לא מחובר'); return sock.sendMessage(jid, content, { messageId: id, ...(quoted ? { quoted } : {}) }); },

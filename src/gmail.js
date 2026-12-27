@@ -139,7 +139,8 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
       await ensure(); if (Date.now() - loadedAt > 6 * 3_600_000) here = ''; // a page left open for days goes stale
       if (!here) { if (!await go(HOME, (x) => x.path?.startsWith('/app/') && x.id)) throw temporary('גוגל צ\'אט לא נטען'); here = 'home'; await wait(1500); }
       const s = await state(); if (s.host !== 'chat.google.com') { here = ''; throw temporary('גוגל צ\'אט נטען מחדש'); }
-      return Object.entries(await tab.run(page.rows)).filter(([id, at]) => at && seen.get(id) !== at).map(([id, at]) => ({ name: `spaces/${id}`, lastActiveTime: new Date(at).toISOString() }));
+      const at = await tab.run(page.rows), names = await tab.run(page.names); // the time is given only for spaces that changed since they were read
+      return [...new Set([...Object.keys(at), ...Object.keys(names)])].map((id) => ({ name: `spaces/${id}`, displayName: names[id] || '', ...(at[id] && seen.get(id) !== at[id] ? { lastActiveTime: new Date(at[id]).toISOString() } : {}) }));
     }),
     async upload(space, file) {
       const folder = join(files, randomUUID()); await mkdir(folder, { recursive: true });

@@ -13,6 +13,11 @@ export function toChatText({ author, text, quote }) {
   return lines.join('\n');
 }
 
+/** A phone number as people write it -> digits with the country code, or ''. */
+export const phoneOf = (t) => { const d = String(t || '').replace(/\D/g, '').replace(/^00/, '').replace(/^0(?=\d{8,9}$)/, '972'); return /^\d{10,15}$/.test(d) ? d : ''; };
+/** The number a space is named after. The whole name has to be one, so dates and names with digits are left alone. */
+export const phoneName = (t) => { const s = plain(t).trim(); return /^(\+|0|972)[\d\s()-]+$/.test(s) ? phoneOf(s) : ''; };
+
 /** Chat's formatted text -> WhatsApp text. */
 export function fromChatText(m) {
   const names = new Map();

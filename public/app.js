@@ -97,11 +97,12 @@ async function chats() {
       flip(!!c.on_, `סנכרון ${c.name}`, (on) => api('chats/toggle', { wa: c.wa, on })))) : [el('p', { className: 'empty' }, list.length ? 'אין שיחה בשם הזה' : 'עוד אין שיחות. הן מופיעות כאן כשמגיעה הודעה חדשה.')]));
   };
   fill();
-  if (state.wa.state === 'open') api('groups').then((g) => groups.append(...g.map((x) => el('option', { value: x.id }, `${x.name} (${x.size})`)))).catch((e) => toast(e.message, true));
+  if (state.wa.state === 'open') api('groups').then((g) => { if (g.length) return groups.append(...g.map((x) => el('option', { value: x.id }, `${x.name} (${x.size})`))); groups.firstChild.textContent = 'אין עוד קבוצות: כל הקבוצות של המספר כבר פתוחות'; groups.disabled = true; return undefined; }).catch((e) => toast(e.message, true));
   return [el('h1', {}, 'שיחות'), el('p', { className: 'lead' }, 'כיבוי שיחה עוצר אותה בשני הכיוונים. מה שנכתב בזמן שהיא כבויה לא יעבור אחר כך.'),
     el('section', { className: 'card' }, el('h2', {}, 'פתיחת מרחב בלי לחכות להודעה'),
       el('div', { className: 'row' }, el('div', { className: 'grow' }, phone), el('div', { className: 'grow' }, name), btn('פתיחה', () => opened({ phone: phone.value, name: name.value }), 'primary')),
-      el('div', { className: 'row' }, el('div', { className: 'grow' }, groups), btn('פתיחה', () => { if (!groups.value) throw new Error('צריך לבחור קבוצה'); return opened({ group: groups.value }); }, 'primary'))),
+      el('div', { className: 'row' }, el('div', { className: 'grow' }, groups), btn('פתיחה', () => { if (!groups.value) throw new Error('צריך לבחור קבוצה'); return opened({ group: groups.value }); }, 'primary')),
+      el('p', { className: 'hint' }, "קבוצה חדשה שמצרפים אליה את המספר בוואטסאפ נפתחת לבד. אפשר גם לפתוח בגוגל צ'אט מרחב חדש ששמו מספר טלפון ולכתוב בו, וההודעה תישלח למספר הזה.")),
     list.length > 8 && el('div', { className: 'field' }, search), box];
 }
 

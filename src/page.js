@@ -17,6 +17,13 @@ export function rows() {
   return out;
 }
 
+/** The name of every space in the side list. */
+export function names() {
+  const out = {};
+  for (const e of document.querySelectorAll('[role=listitem][data-group-id^="space/"]')) if (!e.dataset.topicId) out[e.dataset.groupId.split('/')[1]] = e.querySelector('bdi')?.textContent.trim() || '';
+  return out;
+}
+
 /** All messages of the open space; with an id and an index, brings that attachment into view and says where to click instead. */
 export function messages(wanted, index) {
   const text = (n) => {

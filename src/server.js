@@ -13,7 +13,7 @@ import { createGoogle } from './google.js';
 import { createGmail } from './gmail.js';
 import { createBridge } from './bridge.js';
 import { createScreen } from './screen.js';
-import { cleanName } from './text.js';
+import { cleanName, phoneOf } from './text.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 // outside the program folder: holds the WhatsApp session and the Google sign-in, and must survive an update
@@ -101,7 +101,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     'POST chats/open': (b) => bad(async () => {
       if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל');
       if (b.group) { const g = (await wa.groups()).find((x) => x.id === b.group); if (!g) throw new Error('הקבוצה לא נמצאה'); return bridge.open(g.id, g.name, true); }
-      const d = String(b.phone || '').replace(/\D/g, '').replace(/^0(?=\d{8,9}$)/, '972'); if (!/^\d{10,15}$/.test(d)) throw new Error('מספר הטלפון לא תקין');
+      const d = phoneOf(b.phone); if (!d) throw new Error('מספר הטלפון לא תקין');
       const jid = await wa.lookup(d); if (!jid) throw new Error('למספר הזה אין וואטסאפ');
       return bridge.open(jid, cleanName(b.name) || wa.nameOf([jid]) || `+${d}`, false);
     }),

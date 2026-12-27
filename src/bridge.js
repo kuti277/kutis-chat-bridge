@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { BufferJSON } from '@whiskeysockets/baileys';
 import { readContent } from './content.js';
 import { forChat, forWhatsApp, MAX_CHAT } from './media.js';
-import { bold, cleanName, fromChatText, snippet, split, splitTags, toChatText } from './text.js';
+import { bold, cleanName, fromChatText, phoneName, snippet, split, splitTags, toChatText } from './text.js';
 import { OWN_ID } from './google.js';
 
 const sha = (t) => createHash('sha1').update(t).digest('hex');
@@ -18,7 +18,7 @@ const DAY = 86_400_000, GIVE_UP = 3 * DAY, MIN = 60_000;
  */
 export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900 }) {
   const running = new Map(), locks = new Map(), retry = new Map();
-  let filled = false, problem = '', timer = null, ticking = false, lastList = 0, cold = 0, hasActivity = false, waNext = 0;
+  let filled = false, problem = '', timer = null, ticking = false, lastList = 0, roomsAt = 0, cold = 0, hasActivity = false, waNext = 0;
   const link = (id) => db.one('SELECT * FROM links WHERE wa=?', id);
   const active = () => settings().active && gc.configured();
 
@@ -55,10 +55,14 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     return !!added;
   }
 
+  /** A line from the bridge itself. It is remembered as such, or it would be read back and sent to WhatsApp. */
+  const note = (space, id, text, asBot = false) => withLock(space, async () => { const r = await gc.post(space, { id: chatId(`${space}|${id}`, text, 'h'), text, asBot }); db.run("INSERT OR REPLACE INTO map VALUES(?,?,'',1,'[]',?,?,?,?)", r.name, id, text, r.thread?.name || '', asBot ? 1 : 0, now()); });
+
   /* ---------- what was said before the bridge ---------- */
-  function askHistory(l, anchor) {
+  function askHistory(l, anchor, after = 0) {
     if (l.hist || !settings().history) return;
     db.run('UPDATE links SET hist=1 WHERE wa=?', l.wa); enqueue('hist', l.wa, `hist|${l.wa}`, { anchor });
+    if (after) db.run('UPDATE jobs SET next_at=? WHERE key=?', now() + after, `hist|${l.wa}`);
   }
   /** Earlier messages wait in a line of their own, so new ones always go first. Chat cannot back-date a message, so each carries its date. */
   async function toHistory(id, p) {
@@ -75,10 +79,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       });
       return;
     }
-    if (p.note) { // remembered as the bridge's own, or it would be read back and sent to WhatsApp
-      await withLock(l.space, async () => { const r = await gc.post(l.space, { id: chatId(id, p.note, 'h'), text: p.note, asBot: !!l.as_bot }); db.run("INSERT OR REPLACE INTO map VALUES(?,?,'',1,'[]',?,?,?,?)", r.name, id, p.note, r.thread?.name || '', l.as_bot ? 1 : 0, now()); });
-      return;
-    }
+    if (p.note) { await note(l.space, id, p.note, !!l.as_bot); return; }
     await toChat(id, p);
   }
 
@@ -158,6 +159,46 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   }
 
   /* ---------- Chat -> WhatsApp ---------- */
+  const isOwn = (m) => m.clientAssignedMessageId?.startsWith(OWN_ID) || m.sender?.type === 'BOT' || !!db.one('SELECT 1 FROM map WHERE chat_name=?', m.name);
+
+  /**
+   * A new space that is named after a phone number starts a WhatsApp chat with that number.
+   * Two limits keep strangers from sending through this number: spaces that were there before are left alone, and
+   * nothing starts until the connected account itself has written in the space.
+   */
+  async function fromSpaces(list) {
+    const acc = gc.status().account?.id || '', had = db.get('rooms', null), first = had?.acc !== acc, rooms = first ? { acc, at: now(), list: {} } : had, before = JSON.stringify(rooms.list);
+    const links = new Map(db.all('SELECT wa, space, name FROM links WHERE space IS NOT NULL').map((l) => [l.space, l])), since = (roomsAt || rooms.at) - MIN;
+    for (const s of list) {
+      const name = cleanName(s.displayName), l = links.get(s.name); if (!name) continue;
+      if (l) { if (l.name !== name) db.run('UPDATE links SET name=? WHERE wa=?', name, l.wa); delete rooms.list[s.name]; continue; } // renamed in Chat
+      let r = rooms.list[s.name];
+      if (!r) r = rooms.list[s.name] = first ? { n: name, old: 1 } : { n: name, from: since, go: 1 };
+      else if (r.n !== name) r = rooms.list[s.name] = { n: name, from: r.bad ? r.from : since, go: 1 };
+      const phone = phoneName(name); if (r.old || !phone) continue;
+      if (!settings().privateChats) { r.from = now(); continue; }
+      if (s.lastActiveTime && s.lastActiveTime > (r.t || '')) { r.t = s.lastActiveTime; r.go = 1; }
+      if (!r.go || !wa.ready() || r.next > now()) continue;
+      try { await startChat(s, name, phone, r, acc); r.go = 0; } catch (e) { r.next = now() + MIN; db.log('error', 'שיחה חדשה מצ\'אט', `${name}: ${e.message}`); }
+      if (r.done) delete rooms.list[s.name];
+    }
+    roomsAt = now(); if (first || JSON.stringify(rooms.list) !== before || now() - rooms.at > MIN) { rooms.at = now(); db.set('rooms', rooms); }
+  }
+  async function startChat(s, name, phone, r, acc) {
+    const written = (await withLock(s.name, () => gc.list(s.name, new Date(r.from).toISOString()))).filter((m) => !isOwn(m) && !m.deleteTime);
+    const mail = gc.status().account?.email || '-', me = (who) => who === `users/${acc}` || !!db.one('SELECT 1 FROM members WHERE space=? AND id=? AND email=?', s.name, String(who).slice(6), mail);
+    if (!written.some((m) => me(m.sender?.name))) return;
+    const jid = await wa.lookup(phone);
+    if (!jid) { r.bad = 1; await note(s.name, '', `⚠️ למספר ${name} אין וואטסאפ, וההודעה לא נשלחה. אפשר לתקן את המספר בשם המרחב.`); return; }
+    const id = resolve([jid]), l = link(id);
+    if (l?.space && await gc.exists(l.space)) { await note(s.name, '', `⚠️ כבר יש שיחה עם המספר הזה, במרחב "${l.name}", וההודעה מכאן לא נשלחה. ${l.uri || ''}`.trim()); return; }
+    ensure(id, name, false);
+    db.run('UPDATE links SET space=?, name=?, cursor=?, uri=?, as_bot=0, on_=1, last_at=? WHERE wa=?', s.name, name, new Date(r.from).toISOString(), s.spaceUri || `https://chat.google.com/app/chat/${s.name.split('/')[1]}`, now(), id);
+    r.done = 1; db.log('info', 'שיחה חדשה מצ\'אט', name);
+    await pollSpace(link(id)).catch(() => db.run('UPDATE links SET last_at=? WHERE wa=?', now(), id));
+    await note(s.name, id, '✅ השיחה מחוברת לוואטסאפ. מה שכותבים כאן נשלח למספר הזה. אפשר לשנות את שם המרחב לשם של האדם.').catch((e) => db.log('error', 'שיחה חדשה מצ\'אט', e.message));
+  }
+
   async function pollSpace(l) {
     await withLock(l.space, async () => {
       const list = await gc.list(l.space, l.cursor); if (!list.length) return;
@@ -165,8 +206,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       db.tx(() => {
         for (const m of list) {
           if (m.sender?.displayName) db.run('INSERT INTO people VALUES(?,?,0) ON CONFLICT(id) DO UPDATE SET name=excluded.name', m.sender.name, m.sender.displayName);
-          const own = m.clientAssignedMessageId?.startsWith(OWN_ID) || m.sender?.type === 'BOT' || db.one('SELECT 1 FROM map WHERE chat_name=?', m.name);
-          if (!own && !m.deleteTime && !m.privateMessageViewer) added += enqueue('gc2wa', l.wa, `gc|${m.name}`, m);
+          if (!isOwn(m) && !m.deleteTime && !m.privateMessageViewer) added += enqueue('gc2wa', l.wa, `gc|${m.name}`, m);
           l.cursor = m.createTime;
         }
         db.run('UPDATE links SET cursor=?, last_at=? WHERE wa=?', l.cursor, now(), l.wa);
@@ -214,6 +254,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       await wa.send(id, content, { id: mid, quoted }); quoted = undefined;
       p2done.add(mid); if (p2done.size > 5000) p2done.delete(p2done.values().next().value);
       db.run('INSERT OR REPLACE INTO map VALUES(?,?,?,1,?,?,?,0,?)', m.name, id, mid, '[]', snippet(content.text ?? content.caption ?? text ?? ''), m.thread?.name || '', now());
+      askHistory(l, { jid: id, id: mid, fromMe: true, at: now() }, MIN); l.hist = 1; // a chat that was opened from this side; the phone needs a moment to receive the message
     }
   }
   const p2done = new Set();
@@ -269,14 +310,14 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (!gc.ready()) return;
       if (!filled && settings().history && wa.ready()) { // chats opened before this version, or before the switch was turned on
         filled = true;
-        for (const l of db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 AND hist=0')) { const m = db.one('SELECT wa_id, from_me, at FROM map WHERE wa=? ORDER BY at LIMIT 1', l.wa); if (m) askHistory(l, { jid: l.wa, id: m.wa_id, fromMe: !!m.from_me, at: m.at }); }
+        for (const l of db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 AND hist=0')) { const m = db.one("SELECT wa_id, from_me, at FROM map WHERE wa=? AND wa_id<>'' ORDER BY at LIMIT 1", l.wa); if (m) askHistory(l, { jid: l.wa, id: m.wa_id, fromMe: !!m.from_me, at: m.at }); }
       }
-      const links = db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 ORDER BY last_at DESC'); if (!links.length) return;
-      const due = new Map();
+      const links = db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 ORDER BY last_at DESC'), due = new Map();
       if (now() - lastList > 6000) {
         lastList = now();
         const byName = new Map(links.map((l) => [l.space, l]));
-        for (const s of await gc.spaces()) if (s.lastActiveTime) { hasActivity = true; const l = byName.get(s.name); if (l && s.lastActiveTime > l.cursor) due.set(l.space, l); }
+        const all = await gc.spaces(); await fromSpaces(all);
+        for (const s of all) if (s.lastActiveTime) { hasActivity = true; const l = byName.get(s.name); if (l && s.lastActiveTime > l.cursor) due.set(l.space, l); }
       }
       if (!gc.changesOnly) for (const l of links) if (now() - l.last_at < 15 * MIN && due.size < 30) due.set(l.space, l);
       for (let i = 0, n = gc.changesOnly ? 0 : hasActivity ? 5 : 20; i < Math.min(n, links.length); i++) { cold = (cold + 1) % links.length; due.set(links[cold].space, links[cold]); }

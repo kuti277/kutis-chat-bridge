@@ -11,7 +11,7 @@ import * as page from '../src/page.js';
 const msg = (id, inner, o = {}) => `<div data-topic-id="${id}"><div data-id="${id}" data-user-id="${o.user || 7}"><span data-member-id="user/${o.kind || 'human'}/${o.user || 7}" data-name="דנה כהן" data-hovercard-id="dana@x.co">דנה</span><i data-absolute-timestamp="${o.at || 1798409348502}"></i>${inner}</div></div>`;
 const body = (h) => `<div jsname="bgckF">${h}</div>`;
 const DL = 'https://chat.google.com/api/get_attachment_url?url_type=DOWNLOAD_URL&amp;attachment_token=';
-const html = `<title>x</title><div role="listitem" data-group-id="space/AAA" data-display-timestamp="5">a</div><div role="listitem" data-group-id="dm/BBB" data-display-timestamp="6">b</div>
+const html = `<title>x</title><div role="listitem" data-group-id="space/AAA" data-display-timestamp="5"><span><bdi>050-111 2222</bdi></span><bdi>טקסט</bdi></div><div role="listitem" data-group-id="dm/BBB" data-display-timestamp="6">b</div>
 ${msg('m1', body('<span style="font-weight: bold;">דנה</span><br>שלום <img data-emoji="😀" alt="😀" src="data:,"> <a href="https://a.co/x">קישור</a> <a href="https://b.co">https://b.co</a>'))}
 ${msg('m2', `<div role="button" aria-label="תמונה, a.png."><img alt="a.png" src="data:,"></div>`)}
 ${msg('m3', `<div data-media-type="video" data-media-url="https://chat.google.com/v?content_type=video%2Fwebm"></div><a href="${DL}1">x</a><a href="${DL}1">y</a>`)}
@@ -27,7 +27,7 @@ test('the chat page is read correctly', { skip: !findBrowser() && 'no browser' }
     assert.deepEqual(l.map((m) => m.id), ['m1', 'm2', 'm3', 'm4', 'm5']);
     assert.equal(l[0].text, '*דנה*\nשלום 😀 קישור (https://a.co/x) https://b.co'); assert.equal(l[0].email, 'dana@x.co');
     assert.deepEqual(l.slice(1, 4).map((m) => m.files), [[{ name: 'a.png', type: '' }], [{ name: '', type: 'video/webm' }], [{ name: 's.mp3', type: '' }, { name: 'b.txt', type: '' }]]);
-    assert.equal(l[4].human, false); assert.deepEqual(await t.run(page.rows), { AAA: 5 });
+    assert.equal(l[4].human, false); assert.deepEqual(await t.run(page.rows), { AAA: 5 }); assert.deepEqual(await t.run(page.names), { AAA: '050-111 2222' });
     assert.ok((await t.run(page.messages, 'm2', 0)).x > 0); assert.equal(await t.run(page.messages, 'm2', 4), null);
     assert.equal(await t.run(page.clearBox), true); assert.equal(await t.run(() => document.querySelector('[role=textbox]').innerText.trim()), '');
   } finally { await b.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
