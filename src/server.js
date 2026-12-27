@@ -1,9 +1,10 @@
 import { createServer } from 'node:http';
+import { createServer as createSecure } from 'node:https';
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, extname, join } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
@@ -11,19 +12,22 @@ import { createWa } from './wa.js';
 import { createGoogle } from './google.js';
 import { createGmail } from './gmail.js';
 import { createBridge } from './bridge.js';
+import { createScreen } from './screen.js';
 import { cleanName } from './text.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 // outside the program folder: holds the WhatsApp session and the Google sign-in, and must survive an update
 const HOME = process.env.KUTIS_HOME || join(homedir(), 'KUTIS-Chat-Bridge');
+const VERSION = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, myName: '', members: [] };
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
 
-export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', waFactory = createWa, googleFetch, gmailFactory = createGmail } = {}) {
+export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail } = {}) {
   const local = LOOPBACK.has(host);
-  if (!local && password.length < 10) throw new Error('בהפעלה בשרת חובה להגדיר ADMIN_PASSWORD באורך 10 תווים לפחות');
+  // a server installed without a password asks the first visitor to choose one; until then it does nothing else
+  if (!local && !setup && password.length < 10) throw new Error('בהפעלה בשרת חובה להגדיר ADMIN_PASSWORD באורך 10 תווים לפחות');
   mkdirSync(data, { recursive: true });
   const db = openDb(join(data, 'bridge.db'));
   let settings = { ...DEFAULTS, ...db.get('settings', {}) };
@@ -31,9 +35,10 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
 
   let bridge;
   const wa = waFactory({ db, file: join(data, 'wa-session.db'), onMessage: (m) => bridge.fromWhatsApp(m), onGroup: (g) => bridge.fromGroup(g), onOpen: () => bridge.tick() });
-  const official = createGoogle({ db, ...(googleFetch ? { fetch: googleFetch } : {}) }), gmail = gmailFactory({ db, dir: data });
+  const official = createGoogle({ db, ...(googleFetch ? { fetch: googleFetch } : {}) }), gmail = gmailFactory({ db, dir: data, screen: local ? null : screen });
+  const window = () => gmail.status().available && (local || screen.available()); // a server needs a virtual screen for the sign-in
   // two ways into Google Chat: a separate browser signed in to any account, or the official connection of a Workspace account
-  const mode = () => db.get('g_mode') || (db.get('g_token') || !local || !gmail.status().available ? 'official' : 'browser');
+  const mode = () => db.get('g_mode') || (db.get('g_token') || !window() ? 'official' : 'browser');
   const gc = new Proxy({}, { get: (_, key) => (mode() === 'browser' ? gmail : official)[key] });
   bridge = createBridge({ db, wa, gc, settings: () => (mode() === 'browser' ? { ...settings, members: [] } : settings) });
 
@@ -41,7 +46,10 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   const tokens = new Map(), tries = new Map();
   const same = (a, b) => { const h = (x) => createHash('sha256').update(String(x)).digest(); return timingSafeEqual(h(a), h(b)); };
   const cookie = (req) => /(?:^|;\s*)kbridge=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
-  const signedIn = (req) => { if (!password) return true; const exp = tokens.get(cookie(req)); return !!exp && exp > Date.now(); };
+  const hash = (p, salt) => scryptSync(String(p), salt, 32).toString('hex');
+  const chosen = () => (setup && !password ? db.get('admin', null) : null), unset = () => setup && !password && !chosen();
+  const correct = (p) => { const c = chosen(); return c ? same(hash(p, c.salt), c.hash) : !!password && same(p, password); };
+  const signedIn = (req) => { if (!password && !setup) return true; const exp = tokens.get(cookie(req)); return !!exp && exp > Date.now(); };
   function guard(req) {
     const name = (req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
     if (local && (!LOOPBACK.has(name) || req.headers['x-forwarded-for'])) throw new Fail(403, 'מסך הניהול נפתח רק מהמחשב הזה');
@@ -61,7 +69,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
 
   const api = {
     'GET state': () => ({
-      wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: local && gmail.status().available }, settings, problem: bridge.problem(), password: !!password, local,
+      wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: window(), screen: !local }, settings, problem: bridge.problem(), password: !!password || setup, local, version: VERSION,
       waiting: db.one('SELECT COUNT(*) n FROM jobs WHERE done=0').n, chats: db.one('SELECT COUNT(*) n FROM links WHERE space IS NOT NULL').n,
       today: Object.fromEntries(db.all('SELECT dir, COUNT(*) n FROM jobs WHERE done=1 AND error IS NULL AND at>? GROUP BY dir', new Date().setHours(0, 0, 0, 0)).map((r) => [r.dir, r.n])),
     }),
@@ -79,8 +87,8 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     },
     'POST wa/connect': async () => { wa.connect(); await new Promise((r) => { setTimeout(r, 300); }); return wa.status(); },
     'POST wa/logout': async () => { await wa.logout(); return wa.status(); },
-    'POST google/mode': (b) => bad(async () => { if (b.mode !== 'browser' && b.mode !== 'official') throw new Error('אפשרות לא מוכרת'); if (b.mode === 'browser' && !local) throw new Error('החיבור דרך הדפדפן עובד רק במחשב, לא בשרת'); if (b.mode !== mode()) { db.set('g_mode', b.mode); if (b.mode === 'official') await gmail.pause(); } return {}; }),
-    'POST google/signin': () => bad(async () => { if (!local) throw new Error('החיבור דרך הדפדפן עובד רק במחשב'); await gmail.signIn(); return gmail.status(); }),
+    'POST google/mode': (b) => bad(async () => { if (b.mode !== 'browser' && b.mode !== 'official') throw new Error('אפשרות לא מוכרת'); if (b.mode === 'browser' && !window()) throw new Error('בשרת הזה חסרים הרכיבים לחיבור דרך הדפדפן'); if (b.mode !== mode()) { db.set('g_mode', b.mode); if (b.mode === 'official') await gmail.pause(); } return {}; }),
+    'POST google/signin': () => bad(async () => { if (!window()) throw new Error('בשרת הזה חסרים הרכיבים לחיבור דרך הדפדפן'); await gmail.signIn(); return gmail.status(); }),
     'POST google/signin-done': () => { gmail.finishSignIn(); return {}; },
     'POST google/client': (b) => bad(() => { official.saveClient(String(b.text || '')); return official.status(); }),
     'POST google/robot': (b) => bad(() => { official.saveRobot(String(b.text || '')); return official.status(); }),
@@ -109,30 +117,39 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       let q = ''; try { await official.finish(u.searchParams); } catch (e) { q = `?error=${encodeURIComponent(e.message)}`; }
       res.writeHead(303, { location: `/${q}` }); return res.end();
     }
+    const enter = () => { const token = randomBytes(24).toString('base64url'); tokens.set(token, Date.now() + 14 * 86_400_000); return send(200, {}, { 'set-cookie': `kbridge=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=1209600${local ? '' : '; Secure'}` }); };
+    if (path === '/api/setup' && req.method === 'POST') {
+      const p = String((await body(req)).password || ''); if (!unset()) throw new Fail(409, 'כבר נקבעה סיסמה'); if (p.length < 10) throw new Fail(400, 'צריך לפחות 10 תווים');
+      const salt = randomBytes(16).toString('hex'); db.set('admin', { salt, hash: hash(p, salt) }); return enter();
+    }
     if (path === '/api/login' && req.method === 'POST') {
       const ip = req.socket.remoteAddress, t = tries.get(ip) || { n: 0, at: 0 };
       if (Date.now() - t.at > 60_000) t.n = 0;
       if (t.n >= 8) throw new Fail(429, 'יותר מדי ניסיונות. לנסות שוב בעוד דקה.');
       t.n++; t.at = Date.now(); tries.set(ip, t);
-      if (!password || !same((await body(req)).password, password)) throw new Fail(401, 'סיסמה שגויה');
-      tries.delete(ip); const token = randomBytes(24).toString('base64url'); tokens.set(token, Date.now() + 14 * 86_400_000);
-      return send(200, {}, { 'set-cookie': `kbridge=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=1209600${local ? '' : '; Secure'}` });
+      if (!correct((await body(req)).password)) throw new Fail(401, 'סיסמה שגויה');
+      tries.delete(ip); return enter();
     }
     if (path.startsWith('/api/')) {
-      if (!signedIn(req)) throw new Fail(401, 'צריך להיכנס');
+      if (!signedIn(req)) return send(401, { error: 'צריך להיכנס', setup: unset() });
       const fn = api[`${req.method} ${path.slice(5)}`]; if (!fn) throw new Fail(404, 'לא נמצא');
       return send(200, (await fn(req.method === 'POST' ? await body(req) : {})) ?? {});
     }
-    const file = { '/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/icon.svg': 'icon.svg' }[path];
+    const file = { '/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/icon.svg': 'icon.svg', ...(local ? {} : { '/screen.html': 'screen.html', '/screen.js': 'screen.js' }) }[path] || (path.startsWith('/viewer/') && !local && signedIn(req) ? screen.file(path.slice(8)) : '');
     if (!file || req.method !== 'GET') throw new Fail(404, 'לא נמצא');
     res.writeHead(200, { 'content-type': `${TYPES[extname(file)]}; charset=utf-8`, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'" });
-    res.end(await readFile(join(root, 'public', file)));
+    res.end(await readFile(resolve(root, 'public', file)));
   }
-  const server = createServer((req, res) => route(req, res).catch((e) => {
+  const server = (tls ? createSecure.bind(null, tls) : createServer)((req, res) => route(req, res).catch((e) => {
     if (!(e instanceof Fail)) db.log('error', 'שרת', e.stack || e.message);
     if (!res.headersSent) res.writeHead(e.status || 500, { 'content-type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: e instanceof Fail ? e.message : 'שגיאה פנימית. הפרטים ביומן.' }));
   }));
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => {});
+    try { guard(req); if (local || req.url !== '/screen' || !signedIn(req) || new URL(req.headers.origin).host !== req.headers.host) throw new Error('refused'); } catch { return socket.destroy(); }
+    return screen.join(req, socket, head);
+  });
   await new Promise((ok, no) => { server.once('error', no); server.listen(port, host, ok); });
   if (db.get('wa_linked')) wa.connect();
   bridge.start();
@@ -142,12 +159,12 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   };
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   const port = Number(process.env.PORT || 4720), url = `http://127.0.0.1:${port}`;
   const open = () => { if (process.env.OPEN_BROWSER === '1') spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', windowsHide: true, detached: true }).unref(); };
   process.on('unhandledRejection', (e) => console.error(e));
   try {
-    const s = await startServer({ port, host: process.env.HOST || '127.0.0.1', password: process.env.ADMIN_PASSWORD || '', ...(process.env.DATA_DIR ? { data: process.env.DATA_DIR } : {}) });
+    const s = await startServer({ port, host: process.env.HOST || '127.0.0.1', password: process.env.ADMIN_PASSWORD || '', setup: process.env.SETUP === '1', tls: process.env.TLS_KEY ? { key: readFileSync(process.env.TLS_KEY), cert: readFileSync(process.env.TLS_CERT) } : null, ...(process.env.DATA_DIR ? { data: process.env.DATA_DIR } : {}) });
     console.log(`KUTIS Chat Bridge: ${url}`); open();
     let closing; for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { closing ??= Promise.race([s.close(), new Promise((r) => { setTimeout(r, 8000); })]).then(() => process.exit(0)); });
   } catch (e) {

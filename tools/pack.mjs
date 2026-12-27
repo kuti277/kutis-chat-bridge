@@ -1,4 +1,7 @@
-// Builds dist/kutis-chat-bridge-windows.zip: the program, its libraries and Node itself, ready to unzip and run.
+// Builds the two packages of a release in dist:
+// kutis-chat-bridge-windows.zip: the program, its libraries and Node itself, ready to unzip and run.
+// kutis-chat-bridge-server.tar.gz: the program alone; server/install.sh brings the rest.
+import { execFileSync } from 'node:child_process';
 import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,3 +34,7 @@ const dir = Buffer.concat(index), end = Buffer.alloc(22), start = at;
 end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10); end.writeUInt32LE(dir.length, 12); end.writeUInt32LE(start, 16);
 put(dir); put(end); closeSync(fd);
 console.log(zip, `${files.length} files, ${Math.round(statSync(zip).size / 1048576)}MB`);
+
+const tar = join(root, 'dist', `${name}-server.tar.gz`);
+execFileSync(join(process.env.SystemRoot, 'System32/tar.exe'), ['-czf', tar, '--exclude=.env', '--uid=0', '--gid=0', '-C', root, 'src', 'public', 'server', 'package.json', 'package-lock.json', 'README.md']);
+console.log(tar, `${Math.round(statSync(tar).size / 1024)}KB`);

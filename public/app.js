@@ -9,7 +9,7 @@ function toast(text, isBad) { const t = $('#toast'); t.textContent = text; t.cla
 async function api(path, body) {
   let r; try { r = await fetch(`/api/${path}`, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); } catch { throw new Error('הגשר לא פועל. צריך להפעיל אותו שוב במחשב.'); }
   const j = await r.json().catch(() => ({}));
-  if (r.status === 401 && path !== 'login') { login(); throw new Error('צריך להיכנס'); }
+  if (r.status === 401 && path !== 'login') { login(j.setup); throw new Error('צריך להיכנס'); }
   if (!r.ok) throw new Error(j.error || 'שגיאה'); return j;
 }
 const act = (fn) => async (e) => { const b = e?.currentTarget; if (b?.tagName === 'BUTTON') b.disabled = true; try { await fn(e); } catch (x) { toast(x.message, true); } finally { if (b?.tagName === 'BUTTON') b.disabled = false; } };
@@ -45,7 +45,7 @@ function googleCard() {
   if (g.detail) out.push(el('p', { className: 'note' }, g.detail));
   const swap = (mode, label) => btn(label, async () => { await api('google/mode', { mode }); await refresh(true); }, 'small');
   if (mine) {
-    if (g.signingIn) out.push(el('p', {}, 'נפתח חלון של גוגל. נכנסים בו לחשבון, מחכים שהצ\'אט ייפתח ולוחצים כאן:'), el('div', { className: 'row' }, btn('סיימתי להתחבר', async () => { await api('google/signin-done', {}); toast('בודק את החיבור…'); }, 'primary')), el('p', { className: 'hint' }, 'הסיסמה נכתבת בחלון של גוגל. הגשר לא מחובר אליו בזמן ההתחברות.'));
+    if (g.signingIn) out.push(el('p', {}, 'נפתח חלון של גוגל. נכנסים בו לחשבון, מחכים שהצ\'אט ייפתח ולוחצים כאן:'), el('div', { className: 'row' }, g.screen && el('a', { className: 'btn primary', href: 'screen.html', target: '_blank' }, 'מעבר לחלון של גוגל'), btn('סיימתי להתחבר', async () => { await api('google/signin-done', {}); toast('בודק את החיבור…'); }, g.screen ? '' : 'primary')), el('p', { className: 'hint' }, 'הסיסמה נכתבת בחלון של גוגל. הגשר לא מחובר אליו בזמן ההתחברות.'));
     else if (g.starting) out.push(el('p', {}, 'בודק את החיבור לגוגל…'));
     else if (ok) out.push(el('p', {}, 'חשבון: ', el('bdi', { dir: 'ltr' }, g.account.email)), el('div', { className: 'row' }, btn('ניתוק', async () => { if (confirm('לנתק את גוגל מהגשר? ההתחברות תימחק מהמחשב.')) { await api('google/disconnect', {}); await refresh(true); } })));
     else out.push(el('p', {}, 'מתחברים עם כל חשבון גוגל, גם ‎@gmail.com. הגשר עובד מול דף הצ\'אט בדפדפן נפרד שרץ ברקע.'), el('div', { className: 'row' }, btn('התחברות לגוגל', async () => { toast('פותח…'); await api('google/signin', {}); await refresh(true); }, 'primary')), el('p', { className: 'hint' }, 'זה חיבור לא רשמי. גוגל עלולה להגביל חשבון שפועל כך, ושינוי בדף שלה עלול לעצור את הגשר עד עדכון. מומלץ חשבון נפרד.'));
@@ -128,10 +128,10 @@ async function log() {
   return [el('h1', {}, 'יומן'), el('section', { className: 'card log' }, l.length ? l.map((x) => el('div', { className: x.level }, el('time', {}, when(x.at)), el('b', {}, x.what), el('span', {}, x.detail))) : el('p', { className: 'empty' }, 'אין רישומים'))];
 }
 
-function login() {
+function login(setup) {
   state = null; chrome(); $('#nav').replaceChildren(); drawn = 'login';
-  const p = el('input', { type: 'password', autocomplete: 'current-password', id: 'pw' });
-  main.replaceChildren(el('form', { className: 'card login', onsubmit: async (e) => { e.preventDefault(); try { await api('login', { password: p.value }); drawn = ''; await refresh(true); } catch (x) { toast(x.message, true); } } }, el('label', { className: 'field', htmlFor: 'pw' }, el('b', {}, 'סיסמת הניהול'), p), el('button', { className: 'btn primary' }, 'כניסה')));
+  const p = el('input', { type: 'password', autocomplete: setup ? 'new-password' : 'current-password', id: 'pw', minLength: setup ? 10 : 0 });
+  main.replaceChildren(el('form', { className: 'card login', onsubmit: async (e) => { e.preventDefault(); try { await api(setup ? 'setup' : 'login', { password: p.value }); drawn = ''; await refresh(true); } catch (x) { toast(x.message, true); } } }, el('label', { className: 'field', htmlFor: 'pw' }, el('b', {}, setup ? 'בוחרים סיסמה לגשר' : 'סיסמת הניהול'), p), setup && el('p', { className: 'hint' }, 'לפחות 10 תווים. עם הסיסמה הזו נכנסים למסך הגשר מכאן והלאה, אז כדאי לשמור אותה.'), el('button', { className: 'btn primary' }, setup ? 'שמירה וכניסה' : 'כניסה')));
   p.focus();
 }
 async function draw() {
@@ -140,7 +140,7 @@ async function draw() {
 }
 async function refresh(force) {
   const next = await api('state'), sig = JSON.stringify([next.wa, next.google, next.problem, next.waiting, next.today, next.chats, view]);
-  const first = !state; state = next; if (first || force) chrome();
+  const first = !state; state = next; $('footer').textContent = `קותיס מערכות תקשורת · גרסה ${next.version}`; if (first || force) chrome();
   const typing = main.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (force || (view === 'home' && sig !== drawn && !typing && $('#paste')?.hidden !== false)) { drawn = sig; await draw(); }
 }

@@ -16,7 +16,7 @@ export const mark = (id) => { const h = createHash('sha1').update(id).digest(); 
 const TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', '3gp': 'video/3gpp', mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', opus: 'audio/ogg', pdf: 'application/pdf', txt: 'text/plain' };
 
 /** Google Chat for any Google account, through the Chat page in a separate window. Same methods as createGoogle, so the bridge does not care which one it uses. */
-export function createGmail({ db, dir, args = ['--headless=new', '--window-size=1280,900'], browser = createBrowser({ dir: join(dir, 'google-browser') }) }) {
+export function createGmail({ db, dir, screen = null, args = ['--headless=new', '--window-size=1280,900'], browser = createBrowser({ dir: join(dir, 'google-browser') }) }) {
   const files = join(dir, 'google-files');
   let tab = null, here = '', tail = Promise.resolve(), detail = '', starting = false, stopped = false, posted = 0, chooser = null, loadedAt = 0;
   const downloads = new Map(), seen = new Map(), behind = new Map();
@@ -102,13 +102,13 @@ export function createGmail({ db, dir, args = ['--headless=new', '--window-size=
     /** Opens Google's own sign-in window, unless the separate profile is already signed in. */
     async signIn() {
       if (existsSync(join(dir, 'google-browser')) && !account() && !browser.signingIn()) { await check(); if (account()) return; }
-      await lane(async () => { tab = null; here = ''; detail = ''; db.del('m_expired'); await browser.signIn(LOGIN, check); });
+      await lane(async () => { tab = null; here = ''; detail = ''; db.del('m_expired'); if (!screen) return browser.signIn(LOGIN, check); const [w, h] = screen.size.split(','), env = await screen.start(); return browser.signIn(LOGIN, () => { screen.stop(); return check(); }, { env, more: ['--window-position=0,0', `--window-size=${w},${h}`] }); });
     },
     async pause() { await lane(async () => { await browser.close(); tab = null; here = ''; }); },
     /** Closes the sign-in window the way the X does, so Chrome saves the sign-in; the check starts when it is gone. */
     finishSignIn() { const pid = browser.signingIn(); if (pid) { if (process.platform === 'win32') execFile('taskkill', ['/PID', String(pid)], { windowsHide: true }, () => {}); else process.kill(pid, 'SIGTERM'); } },
     async disconnect() { for (const k of ['m_account', 'm_expired']) db.del(k); await lane(async () => { await browser.close(); tab = null; await rm(join(dir, 'google-browser'), { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); }); detail = ''; },
-    async stop() { stopped = true; await browser.close(); },
+    async stop() { stopped = true; this.finishSignIn(); await browser.close(); screen?.stop(); },
 
     createSpace: ({ name }) => guarded(async () => {
       await ensure(); const at = new Date().toISOString();

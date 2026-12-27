@@ -6,7 +6,7 @@ const PLACES = process.platform === 'win32'
   ? [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA].filter(Boolean).flatMap((p) => [join(p, 'Google/Chrome/Application/chrome.exe')]).concat([process.env['PROGRAMFILES(X86)'], process.env.PROGRAMFILES].filter(Boolean).map((p) => join(p, 'Microsoft/Edge/Application/msedge.exe')))
   : ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'];
 export const findBrowser = () => (process.env.CHROME_PATH ? [process.env.CHROME_PATH] : PLACES).find((p) => existsSync(p)) || '';
-const BASE = ['--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-features=Translate'];
+const BASE = ['--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-features=Translate', ...(process.platform === 'linux' ? ['--password-store=basic'] : [])]; // on Linux the sign-in must be readable with and without a desktop
 const AWAKE = ['--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'];
 const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
@@ -46,10 +46,10 @@ export function createBrowser({ dir, exe = findBrowser(), extra = [] }) {
     on(fn) { onEvent = fn; },
     send,
     /** The user's own sign-in window. `done` runs once it is closed. */
-    async signIn(url, done = () => {}) {
+    async signIn(url, done = () => {}, { env, more = [] } = {}) {
       need(); await this.close(); if (plain) return;
-      const p = plain = spawn(exe, args(['--new-window', url]), { stdio: 'ignore' });
-      p.once('error', () => { if (plain === p) plain = null; }); p.once('exit', () => { if (plain === p) { plain = null; done(); } });
+      const p = plain = spawn(exe, args([...more, '--new-window', url]), { stdio: 'ignore', ...(env ? { env } : {}) });
+      p.once('error', () => { if (plain === p) { plain = null; done(); } }); p.once('exit', () => { if (plain === p) { plain = null; done(); } });
     },
     async start(more = []) {
       need(); if (child) return;
