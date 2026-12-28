@@ -2,8 +2,9 @@ import { createServer } from 'node:http';
 import { createServer as createSecure } from 'node:https';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { createWriteStream, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statfsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +14,7 @@ import { createGoogle } from './google.js';
 import { createGmail } from './gmail.js';
 import { createBridge } from './bridge.js';
 import { createScreen } from './screen.js';
+import { openExported } from './exported.js';
 import { cleanName, phoneOf } from './text.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -22,6 +24,7 @@ const VERSION = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).ver
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, history: true, relay: false, relayGroups: false, chatGroups: true, relayPhone: '', myName: '', members: [] };
+const MAX_EXPORT = 2 * 1024 ** 3, MAX_LINES = 10_000;
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
 
 export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail } = {}) {
@@ -31,7 +34,10 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   mkdirSync(data, { recursive: true });
   const db = openDb(join(data, 'bridge.db'));
   let settings = { ...DEFAULTS, ...db.get('settings', {}) };
-  db.cleanup(); const timer = setInterval(db.cleanup, 3_600_000); timer.unref();
+  const imports = join(data, 'imports'), offered = new Map(); mkdirSync(imports, { recursive: true });
+  /** An uploaded export is kept only until its last message has passed. */
+  const tidy = () => { db.cleanup(); for (const f of readdirSync(imports)) if (!offered.has(f) && !db.one("SELECT 1 FROM jobs WHERE done=0 AND dir='hist' AND payload LIKE ?", `%${f}%`)) rmSync(join(imports, f), { force: true }); };
+  tidy(); const timer = setInterval(tidy, 3_600_000); timer.unref();
 
   let bridge;
   const wa = waFactory({ db, file: join(data, 'wa-session.db'), onMessage: (m) => bridge.fromWhatsApp(m), onGroup: (g) => bridge.fromGroup(g), onRename: (g) => bridge.renamed(g), onHistory: (h) => bridge.fromHistory(h), onOpen: () => bridge.tick() });
@@ -50,13 +56,14 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   const chosen = () => (setup && !password ? db.get('admin', null) : null), unset = () => setup && !password && !chosen();
   const correct = (p) => { const c = chosen(); return c ? same(hash(p, c.salt), c.hash) : !!password && same(p, password); };
   const signedIn = (req) => { if (!password && !setup) return true; const exp = tokens.get(cookie(req)); return !!exp && exp > Date.now(); };
+  const isUpload = (req) => req.method === 'POST' && req.url.split('?')[0] === '/api/chats/export';
   function guard(req) {
     const name = (req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
     if (local && (!LOOPBACK.has(name) || req.headers['x-forwarded-for'])) throw new Fail(403, 'מסך הניהול נפתח רק מהמחשב הזה');
     if (req.method !== 'GET') {
       const o = req.headers.origin;
       if (o && (o === 'null' || new URL(o).host !== req.headers.host)) throw new Fail(403, 'בקשה מאתר אחר');
-      if (!/^application\/json/.test(req.headers['content-type'] || '')) throw new Fail(415, 'נדרש JSON');
+      if (!/^application\/json/.test(req.headers['content-type'] || '') && !(isUpload(req) && req.headers['content-type'] === 'application/octet-stream')) throw new Fail(415, 'נדרש JSON');
     }
   }
   async function body(req) {
@@ -64,6 +71,19 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     for await (const c of req) { n += c.length; if (n > 200_000) throw new Fail(413, 'הבקשה גדולה מדי'); chunks.push(c); }
     if (!n) return {};
     try { return JSON.parse(Buffer.concat(chunks)) || {}; } catch { throw new Fail(400, 'JSON לא תקין'); }
+  }
+  /** The file of "Export chat". It is read and described here, and passes to the space only after the user agrees. */
+  async function upload(req, id) {
+    const l = db.one('SELECT wa, name FROM links WHERE wa=? AND space IS NOT NULL', id); if (!l) throw new Fail(404, 'לשיחה הזאת עוד אין מרחב');
+    const disk = statfsSync(imports), room = Math.min(MAX_EXPORT, disk.bavail * disk.bsize - 1e9); if (Number(req.headers['content-length'] || 0) > room) throw new Fail(413, room < MAX_EXPORT ? 'אין מספיק מקום פנוי לקובץ הזה' : 'הקובץ גדול מ-2GB. אפשר לייצא שוב בלי מדיה');
+    const name = `${randomBytes(12).toString('hex')}.export`, path = join(imports, name); offered.set(name, null);
+    try {
+      let n = 0; await pipeline(req, async function* (from) { for await (const c of from) { n += c.length; if (n > room) throw new Fail(413, 'הקובץ גדול מדי'); yield c; } }, createWriteStream(path));
+      const all = await openExported(path).catch((e) => { throw new Fail(400, e.message); }); if (!all.length) throw new Fail(400, 'לא נמצאו הודעות בקובץ. צריך קובץ מתוך "ייצוא צ\'אט" בוואטסאפ');
+      const list = bridge.newInExport(l.wa, all), kept = list.slice(-MAX_LINES), drop = setTimeout(() => { offered.delete(name); rmSync(path, { force: true }); }, 1_800_000); drop.unref();
+      offered.set(name, { wa: l.wa, list: kept, drop });
+      return { file: name, name: l.name, count: kept.length, known: all.length - list.length, older: list.length - kept.length, media: kept.filter((m) => m.file).length, from: kept[0]?.at, to: kept.at(-1)?.at, authors: [...new Set(kept.map((m) => m.author))].slice(0, 5) };
+    } catch (e) { offered.delete(name); rmSync(path, { force: true }); throw e; }
   }
   const bad = async (fn) => { try { return await fn(); } catch (e) { throw e instanceof Fail ? e : new Fail(400, e.message); } };
 
@@ -106,6 +126,11 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     'GET chats': () => db.all('SELECT l.wa, l.name, l.is_group, l.on_, l.uri, l.last_at, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM jobs j WHERE j.wa=l.wa AND j.done=0) waiting FROM links l ORDER BY l.last_at DESC LIMIT 500').map((c) => ({ ...c, uri: /^https:\/\//.test(c.uri || '') ? c.uri : '' })),
     'POST chats/toggle': (b) => { const l = db.one('SELECT wa FROM links WHERE wa=?', String(b.wa)); if (!l) throw new Fail(404, 'השיחה לא נמצאה'); bridge.toggle(l.wa, !!b.on); return {}; },
     'POST chats/reopen': (b) => bad(async () => { if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל'); return bridge.reopen(String(b.wa)); }),
+    'POST chats/import': (b) => bad(async () => {
+      const name = String(b.file), o = offered.get(name); if (!o) throw new Error('הקובץ כבר לא כאן. צריך להעלות אותו שוב');
+      const path = join(imports, name); clearTimeout(o.drop);
+      try { return { count: b.go ? bridge.fromExport(o.wa, o.list, path) : 0 }; } finally { offered.delete(name); if (!b.go) rmSync(path, { force: true }); }
+    }),
     'GET groups': () => bad(async () => { const have = new Set(db.all('SELECT wa FROM links WHERE space IS NOT NULL UNION SELECT grp FROM relay').map((r) => r.wa)); return (await wa.groups()).filter((g) => !have.has(g.id)).sort((a, b) => a.name.localeCompare(b.name, 'he')); }),
     'POST chats/open': (b) => bad(async () => {
       if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל');
@@ -141,6 +166,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     }
     if (path.startsWith('/api/')) {
       if (!signedIn(req)) return send(401, { error: 'צריך להיכנס', setup: unset() });
+      if (isUpload(req)) return send(200, await upload(req, u.searchParams.get('wa') || ''));
       const fn = api[`${req.method} ${path.slice(5)}`]; if (!fn) throw new Fail(404, 'לא נמצא');
       return send(200, (await fn(req.method === 'POST' ? await body(req) : {})) ?? {});
     }
@@ -154,6 +180,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     if (!res.headersSent) res.writeHead(e.status || 500, { 'content-type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: e instanceof Fail ? e.message : 'שגיאה פנימית. הפרטים ביומן.' }));
   }));
+  server.requestTimeout = 3_600_000; // an export with media can take a while to come up
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
     try { guard(req); if (local || req.url !== '/screen' || !signedIn(req) || new URL(req.headers.origin).host !== req.headers.host) throw new Error('refused'); } catch { return socket.destroy(); }

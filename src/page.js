@@ -40,15 +40,17 @@ export function messages(wanted, index) {
     if (n.tagName === 'LI') return `• ${t}\n`;
     return /^(DIV|P|UL|OL|BLOCKQUOTE|PRE)$/.test(n.tagName) && t && !t.endsWith('\n') ? `${t}\n` : t;
   };
-  const LINK = 'a[href*="url_type=DOWNLOAD_URL"]';
+  const LINK = 'a[href*="url_type=DOWNLOAD_URL"]', VOICE = '[data-media-type=audio][data-media-url]';
   const nameOf = (e) => e.title || e.querySelector('img[alt]')?.alt || '';
   const attachments = (m) => {
     const cards = [...m.querySelectorAll('[role=button][aria-label]')].filter((e) => { const n = nameOf(e); return n && e.getAttribute('aria-label').includes(n) && !e.closest('[jsname=bgckF],a[href]') && !e.querySelector('img[data-emoji]'); });
     const links = [...new Map([...m.querySelectorAll(LINK)].map((e) => [e.href, e])).values()];
-    const types = [...m.querySelectorAll('[data-media-url]')].map((e) => new URL(e.dataset.mediaUrl, location.href).searchParams.get('content_type') || '');
+    const types = [...m.querySelectorAll('[data-media-url]')].filter((e) => !e.matches(VOICE) && !e.querySelector(VOICE)).map((e) => new URL(e.dataset.mediaUrl, location.href).searchParams.get('content_type') || '');
     // a sound file shows both a card and a download link: they are one attachment
     const out = cards.map((el) => { for (let p = el; p && p !== m; p = p.parentElement) { const l = links.filter((x) => p.contains(x)); if (l.length > 1 || cards.some((c) => c !== el && p.contains(c))) break; if (l.length) return { name: nameOf(el), type: '', el: links.splice(links.indexOf(l[0]), 1)[0], link: true }; } return { name: nameOf(el), type: '', el }; });
-    return [...out, ...links.map((el, i) => ({ name: '', type: types[i] || 'video/mp4', el, link: true }))];
+    // a voice message has a player and no download button; the address of its sound is on the player
+    const voices = [...m.querySelectorAll(VOICE)].map((el) => ({ name: 'UserRecording.m4a', type: 'audio/mp4', el, url: new URL(el.dataset.mediaUrl, location.href) })).filter((v) => v.url.origin === 'https://chat.google.com');
+    return [...out, ...links.map((el, i) => ({ name: '', type: types[i] || 'video/mp4', el, link: true })), ...voices];
   };
   // a picture chosen from Chat's own GIF window: a button without a file name; a link's preview looks similar but holds the link
   const picked = (m) => (m.querySelector('[data-chip-index] a[href]') ? [] : [...m.querySelectorAll('[data-chip-index] [role=button][aria-label] img[src]')].filter((e) => !e.alt && !e.closest('[role=button]').title && /^https:\/\/[\w-]+\.googleusercontent\.com\/proxy/.test(e.src)).map((e) => e.src));
@@ -56,6 +58,7 @@ export function messages(wanted, index) {
   if (wanted) {
     const a = all.filter((m) => m.dataset.id === wanted).flatMap(attachments)[index]; if (!a) return null;
     if (a.link) { a.el.click(); return { clicked: true }; }
+    if (a.url) { const l = document.createElement('a'); l.href = a.url.href; document.body.append(l); l.click(); l.remove(); return { clicked: true }; }
     a.el.scrollIntoView({ block: 'center' }); const r = a.el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
   }
   return all.map((m) => {

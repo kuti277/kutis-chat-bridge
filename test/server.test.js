@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
 import { startServer } from '../src/server.js';
-import { fakeGoogle, fakeWa } from './fakes.js';
+import { fakeGoogle, fakeWa, zip } from './fakes.js';
 
 const data = () => mkdtempSync(join(tmpdir(), 'kcb-test-'));
 const boot = async (o = {}) => { const g = fakeGoogle(), s = await startServer({ port: 0, data: data(), waFactory: () => fakeWa(), googleFetch: g.fetch, ...o }); return { ...s, g, url: `http://127.0.0.1:${s.port}` }; };
@@ -90,4 +90,20 @@ test('the program starts also through a shortcut to its folder, as it is install
   const dir = data(), link = join(dir, 'current'); symlinkSync(join(import.meta.dirname, '..'), link, 'junction');
   const p = spawn(process.execPath, ['--no-warnings', join(link, 'src/server.js')], { stdio: 'ignore', env: { ...process.env, PORT: '4797', DATA_DIR: join(dir, 'd'), OPEN_BROWSER: '' } }), end = once(p, 'exit');
   try { let ok = false; for (let i = 0; i < 40 && !ok; i++) { await new Promise((r) => { setTimeout(r, 150); }); ok = await fetch('http://127.0.0.1:4797/health').then((r) => r.ok, () => false); } assert.equal(ok, true); } finally { p.kill(); await end; }
+});
+
+test('an export is described first, passes only after a yes, skips what is already there, and is then deleted', async () => {
+  const dir = data(), s = await boot({ data: dir }), G = '1@g.us', now = Date.now(), up = (b, wa = G, h = {}) => fetch(`${s.url}/api/chats/export?wa=${encodeURIComponent(wa)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream', ...h }, body: b }), left = () => readdirSync(join(dir, 'imports')).length;
+  try {
+    s.db.set('g_client', { id: 'c', secret: 's' }); s.db.set('g_token', 'r'); s.db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'א' });
+    await s.bridge.fromWhatsApp({ ids: [G], id: 'LIVE', fromMe: false, authors: ['9@lid'], author: 'דנה', isGroup: true, chatName: 'משפחה', at: now, raw: { key: { id: 'LIVE', remoteJid: G }, message: { conversation: 'כבר עבר' } } }); await s.bridge.idle(); assert.equal(s.g.messages.length, 1);
+    const when = new Date(now).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+    const file = zip([['_chat.txt', `12.3.2026, 14:05 - דנה: כבר עבר\n12.3.2026, 14:06 - יוסי: IMG-20260312-WA0001.jpg (קובץ מצורף)\nכיתוב\n${when} - דנה: כבר עבר`], ['IMG-20260312-WA0001.jpg', 'pic']]);
+    assert.equal((await up(file, G, { origin: 'https://evil.example' })).status, 403); assert.equal((await up(file, '7@g.us')).status, 404); assert.equal((await up('סתם טקסט ארוך בלי הודעות')).status, 400); assert.equal(left(), 0);
+    let j = await (await up(file)).json(); assert.deepEqual([j.name, j.count, j.known, j.media, j.authors], ['משפחה', 2, 1, 1, ['דנה', 'יוסי']]); assert.equal(left(), 1); await post(`${s.url}/api/chats/import`, { file: j.file, go: false }); assert.equal(left(), 0); assert.equal(s.g.messages.length, 1);
+    j = await (await up(file)).json(); assert.deepEqual(await (await post(`${s.url}/api/chats/import`, { file: j.file, go: true })).json(), { count: 2 }); assert.equal((await post(`${s.url}/api/chats/import`, { file: j.file, go: true })).status, 400); await s.bridge.idle();
+    assert.deepEqual(s.g.messages.slice(1).map((m) => m.text), ['⏪ 2 הודעות קודמות מוואטסאפ, מהישנה לחדשה', '*דנה · 12.3.2026, 14:05*\nכבר עבר', '*יוסי · 12.3.2026, 14:06*\nכיתוב', '⏩ סוף ההודעות הקודמות']); assert.equal([...s.g.media.values()][0].buf.toString(), 'pic');
+    j = await (await up(file)).json(); assert.equal(j.count, 0); await post(`${s.url}/api/chats/import`, { file: j.file, go: false });
+  } finally { await s.close(); }
+  const again = await boot({ data: dir }); try { assert.equal(left(), 0); } finally { await again.close(); }
 });

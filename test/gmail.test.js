@@ -19,6 +19,7 @@ ${msg('m4', `<div><div role="button" aria-label="אודיו, s.mp3." title="s.mp
 ${msg('m5', body('בוט'), { kind: 'bot', user: 9 })}
 ${msg('m7', '<div data-chip-index="0"><div role="button" aria-label="תמונה, ."><img src="https://lh4.googleusercontent.com/proxy/abc"></div></div>')}
 ${msg('m8', '<div data-chip-index="0"><a href="https://a.co">a</a><div role="button" aria-label="תמונה, ."><img src="https://lh4.googleusercontent.com/proxy/def"></div></div>')}
+${msg('m9', '<div data-media-url="https://chat.google.com/api/get_attachment_url?t=1" data-duration-ms="2"><div data-media-type="audio" data-media-url="https://chat.google.com/api/get_attachment_url?t=1"><button aria-label="הפעלה"></button></div></div><div role="button" aria-label=" הצגה או הסתרה של התמליל"></div>')}
 <div data-is-detailed-thread-view="true">${msg('m6', body('בשרשור'))}</div><div role="textbox" contenteditable="true">טיוטה ישנה</div>`;
 
 test('the chat page is read correctly', { skip: !findBrowser() && 'no browser' }, async () => {
@@ -26,11 +27,12 @@ test('the chat page is read correctly', { skip: !findBrowser() && 'no browser' }
   try {
     await b.start(); const t = await b.tab(); const { frameTree } = await t.cmd('Page.getFrameTree'); await t.cmd('Page.setDocumentContent', { frameId: frameTree.frame.id, html });
     const l = await t.run(page.messages);
-    assert.deepEqual(l.map((m) => m.id), ['m1', 'm2', 'm3', 'm4', 'm5', 'm7', 'm8']); assert.deepEqual(l.map((m) => m.gifs.length), [0, 0, 0, 0, 0, 1, 0]);
+    assert.deepEqual(l.map((m) => m.id), ['m1', 'm2', 'm3', 'm4', 'm5', 'm7', 'm8', 'm9']); assert.deepEqual(l.map((m) => m.gifs.length), [0, 0, 0, 0, 0, 1, 0, 0]); assert.deepEqual(l[7].files, [{ name: 'UserRecording.m4a', type: 'audio/mp4' }]);
     assert.equal(l[0].text, '*דנה*\nשלום 😀 קישור (https://a.co/x) https://b.co'); assert.equal(l[0].email, 'dana@x.co');
     assert.deepEqual(l.slice(1, 4).map((m) => m.files), [[{ name: 'a.png', type: '' }], [{ name: '', type: 'video/webm' }], [{ name: 's.mp3', type: '' }, { name: 'b.txt', type: '' }]]);
     assert.equal(l[4].human, false); assert.deepEqual(await t.run(page.rows), { AAA: 5 }); assert.deepEqual(await t.run(page.names), { AAA: '050-111 2222 🤖' }); assert.equal(await t.run(page.title), 'צוות 🤖'); assert.ok((await t.run(page.titlePlace)).x > 0);
     assert.ok((await t.run(page.messages, 'm2', 0)).x > 0); assert.equal(await t.run(page.messages, 'm2', 4), null);
+    await t.run(() => { document.addEventListener('click', (e) => { e.preventDefault(); window.hit = e.target.href; }, { once: true }); }); assert.deepEqual(await t.run(page.messages, 'm9', 0), { clicked: true }); assert.equal(await t.run(() => window.hit), 'https://chat.google.com/api/get_attachment_url?t=1');
     assert.equal(await t.run(page.allowOutside), false); await t.run(() => { document.body.insertAdjacentHTML('beforeend', '<div role="dialog"><input type="checkbox"></div>'); }); assert.equal(await t.run(page.allowOutside, true), false); assert.equal(await t.run(page.allowOutside), true); assert.equal(await t.run(page.allowOutside, true), true); assert.equal(await t.run(page.allowOutside), true); assert.equal(await t.run(page.allowOutside, true), true);
     assert.equal(await t.run(page.clearBox), true); assert.equal(await t.run(() => document.querySelector('[role=textbox]').innerText.trim()), '');
   } finally { await b.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }

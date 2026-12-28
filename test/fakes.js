@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { deflateRawSync } from 'node:zlib';
 
 /** A stand-in for Google's token and Chat endpoints that enforces the documented rules the bridge depends on. */
 export function fakeGoogle() {
@@ -73,4 +74,16 @@ export function fakeWa() {
     async download(raw) { const f = w.files.get(raw.key.id); if (!f) throw Object.assign(new Error('gone'), { statusCode: 410 }); return f; },
     status: () => ({ state: 'open', qr: '', me: '972500000000', detail: '' }), connect() {}, async stop() {}, async logout() {}, async groups() { return []; }, async lookup(p) { if (w.lookFail) throw new Error('offline'); return w.numbers?.includes(p) ? `${p}@s.whatsapp.net` : null; }, async inGroup() { return !!w.inside; }, async openGroup(name, phone) { w.opened = [...w.opened || [], { name, phone }]; if (w.groupFail) throw new Error('no'); const id = `90${w.opened.length}@g.us`; return { id, inside: !w.shy, invite: w.shy ? 'https://chat.whatsapp.com/ABC' : '' }; }, async history(jids, anchor, count) { w.asked = [...w.asked || [], { jids, anchor, count }]; if (!w.past) throw new Error('phone is off'); return w.past; },
   });
+}
+
+/** A small zip, the way a phone writes an export. */
+export function zip(files) {
+  const parts = [], table = []; let at = 0;
+  for (const [name, data, method = 8] of files) {
+    const n = Buffer.from(name), raw = Buffer.from(data), d = method ? deflateRawSync(raw) : raw, h = Buffer.alloc(30), c = Buffer.alloc(46);
+    h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(method, 8); h.writeUInt16LE(n.length, 26);
+    c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(method, 10); c.writeUInt32LE(d.length, 20); c.writeUInt32LE(raw.length, 24); c.writeUInt16LE(n.length, 28); c.writeUInt32LE(at, 42);
+    parts.push(h, n, d); table.push(c, n); at += 30 + n.length + d.length;
+  }
+  const t = Buffer.concat(table), e = Buffer.alloc(22); e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(files.length, 10); e.writeUInt32LE(t.length, 12); e.writeUInt32LE(at, 16); return Buffer.concat([...parts, t, e]);
 }

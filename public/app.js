@@ -16,6 +16,7 @@ const act = (fn) => async (e) => { const b = e?.currentTarget; if (b?.tagName ==
 const btn = (label, fn, cls = '') => el('button', { className: `btn ${cls}`, type: 'button', onclick: act(fn) }, label);
 const link = (href, text) => el('a', { href, target: '_blank', rel: 'noopener' }, text);
 const when = (ms) => (ms ? new Date(ms).toLocaleString('he-IL', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
+const day = (ms) => new Date(ms).toLocaleDateString('he-IL');
 const flip = (checked, label, fn) => { const i = el('input', { type: 'checkbox', checked, onchange: async () => { try { await fn(i.checked); } catch (e) { i.checked = !i.checked; toast(e.message, true); } } }); i.setAttribute('aria-label', label); return el('label', { className: 'switch' }, i, el('i')); };
 async function pickFile(input) { const f = input.files[0]; if (!f) throw new Error('צריך לבחור קובץ'); if (f.size > 100000) throw new Error('הקובץ גדול מדי'); return f.text(); }
 
@@ -90,12 +91,27 @@ async function chats() {
   const phone = el('input', { dir: 'ltr', type: 'tel', placeholder: '050-0000000', 'aria-label': 'מספר טלפון' }), name = el('input', { placeholder: 'שם (לא חובה)', 'aria-label': 'שם' }), groups = el('select', { 'aria-label': 'קבוצה' }, el('option', { value: '' }, 'בחירת קבוצה'));
   const opened = async (b) => { const r = b.reopen ? await api('chats/reopen', { wa: b.reopen }) : await api('chats/open', b); toast(`נפתח מרחב: ${r.name}`); drawn = ''; draw(); };
   const search = el('input', { type: 'search', placeholder: 'חיפוש שיחה', 'aria-label': 'חיפוש שיחה', oninput: () => fill() });
+  const bring = (c) => {
+    const file = el('input', { type: 'file', accept: '.zip,.txt', hidden: true, 'aria-label': `קובץ ייצוא של ${c.name}` });
+    const b = btn('ייבוא מקובץ', () => file.click(), 'small');
+    file.onchange = async () => {
+      const f = file.files[0]; if (!f) return; b.disabled = true; b.textContent = 'קורא את הקובץ…';
+      try {
+        let r; try { r = await fetch(`/api/chats/export?wa=${encodeURIComponent(c.wa)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: f }); } catch { throw new Error('הקובץ לא עלה. צריך לנסות שוב'); }
+        const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'הקובץ לא עלה');
+        const go = j.count && confirm([`להעביר למרחב "${j.name}" ${j.count} הודעות${j.media ? `, מהן ${j.media} עם קובץ` : ''}?`, `מ-${day(j.from)} עד ${day(j.to)}`, `כותבים: ${j.authors.join(', ')}`, j.known && `${j.known} הודעות כבר נמצאות במרחב ולא ייכנסו שוב.`, j.older && `${j.older} הודעות ישנות יותר לא ייכנסו.`].filter(Boolean).join('\n'));
+        const { count } = await api('chats/import', { file: j.file, go: !!go }); toast(go ? `${count} הודעות עוברות עכשיו למרחב` : j.count ? 'הייבוא בוטל' : 'כל ההודעות מהקובץ כבר במרחב');
+      } catch (e) { toast(e.message, true); } finally { b.disabled = false; b.textContent = 'ייבוא מקובץ'; file.value = ''; }
+    };
+    return [b, file];
+  };
   const fill = () => {
     const shown = list.filter((c) => c.name.includes(search.value.trim()));
     box.replaceChildren(...(shown.length ? shown.map((c) => el('div', { className: 'item' },
       el('div', {}, el('b', {}, c.name), el('span', { className: 'hint' }, [c.is_group ? 'קבוצה' : 'שיחה פרטית', when(c.last_at), c.waiting && `${c.waiting} ממתינות`].filter(Boolean).join(' · '))),
       c.uri && el('a', { className: 'btn small', href: c.uri, target: '_blank', rel: 'noopener' }, "פתיחה בצ'אט"),
       c.uri && btn('מרחב חדש', async () => { if (confirm(`לפתוח מרחב חדש לשיחה "${c.name}"?\nההודעות יועתקו אליו. המרחב הנוכחי יישאר בצ'אט, אבל לא יהיה מחובר יותר.`)) await opened({ reopen: c.wa }); }, 'small'),
+      ...(c.uri ? bring(c) : []),
       flip(!!c.on_, `סנכרון ${c.name}`, (on) => api('chats/toggle', { wa: c.wa, on })))) : [el('p', { className: 'empty' }, list.length ? 'אין שיחה בשם הזה' : 'עוד אין שיחות. הן מופיעות כאן כשמגיעה הודעה חדשה.')]));
   };
   fill();
@@ -106,6 +122,8 @@ async function chats() {
       el('div', { className: 'row' }, el('div', { className: 'grow' }, groups), btn('פתיחה', () => { if (!groups.value) throw new Error('צריך לבחור קבוצה'); return opened({ group: groups.value }); }, 'primary')),
       el('p', { className: 'hint' }, "למרחב שנפתח מגרסה 1.6.0 אפשר לצרף גם אנשים מחוץ לארגון, כמו כתובות gmail. לשיחה ותיקה לוחצים \"מרחב חדש\"."),
       el('p', { className: 'hint' }, "קבוצה חדשה שמצרפים אליה את המספר בוואטסאפ נפתחת לבד. אפשר גם לפתוח בגוגל צ'אט מרחב חדש ששמו מספר טלפון ולכתוב בו, וההודעה תישלח למספר הזה.")),
+    el('section', { className: 'card' }, el('h2', {}, 'הודעות ישנות של קבוצה'), el('p', {}, 'מספר שצורף לקבוצה לא מקבל את מה שנכתב בה קודם. מביאים את זה מטלפון של מי שכבר היה חבר בה:'),
+      el('ol', {}, el('li', {}, 'פותחים בו את הקבוצה, ובתפריט בוחרים "ייצוא צ\'אט" ואז "כולל מדיה".'), el('li', {}, 'שומרים את הקובץ, או שולחים אותו במייל למחשב.'), el('li', {}, 'כאן, ליד שם הקבוצה, לוחצים "ייבוא מקובץ" ובוחרים אותו.'))),
     list.length > 8 && el('div', { className: 'field' }, search), box];
 }
 

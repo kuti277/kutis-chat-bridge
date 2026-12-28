@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { BufferJSON } from '@whiskeysockets/baileys';
 import { carry, readContent } from './content.js';
 import { forChat, forWhatsApp, MAX_CHAT } from './media.js';
+import { exportId, readExported } from './exported.js';
 import { bold, cleanName, fromChatText, phoneName, snippet, split, splitTags, toChatText } from './text.js';
 import { OWN_ID } from './google.js';
 
@@ -67,7 +68,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     for (const a of m.attachment || []) {
       try {
         if (!a.attachmentDataRef) throw Object.assign(new Error('קובץ מדרייב'), { permanent: true });
-        const type = a.contentType || 'application/octet-stream', buf = await gc.download(a.attachmentDataRef.resourceName, MAX_CHAT); files.push(await gc.upload(l.space, { buf, mime: type, name: a.contentName || `file.${{ 'video/mp4': 'mp4', 'video/webm': 'webm', 'image/jpeg': 'jpg', 'image/png': 'png', 'audio/mpeg': 'mp3' }[type] || 'bin'}` }, !!l.as_bot));
+        const type = a.contentType || 'application/octet-stream', buf = await gc.download(a.attachmentDataRef.resourceName, MAX_CHAT), sound = /^audio\//.test(type) && await forChat(buf, { kind: 'audio', mime: type, name: a.contentName, label: 'הקלטה' }, Date.parse(m.createTime)); files.push(await gc.upload(l.space, sound?.buf ? sound : { buf, mime: type, name: a.contentName || `file.${{ 'video/mp4': 'mp4', 'video/webm': 'webm', 'image/jpeg': 'jpg', 'image/png': 'png', 'audio/mpeg': 'mp3' }[type] || 'bin'}` }, !!l.as_bot));
       } catch (e) { if (!e.permanent && tries < 4) throw e; text += `\n[הקובץ ${a.contentName || ''} לא הועתק]`; db.log('error', 'העתקה למרחב החדש', e.message); }
     }
     for (const g of m.attachedGifs || []) { const f = await gif(g.uri); if (f) files.push(await gc.upload(l.space, f, !!l.as_bot)); else text += `\n${unreadable(g.uri)}`; }
@@ -184,13 +185,13 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     await toChat(id, p);
   }
 
-  const missing = (id, list) => list.filter((m) => { const c = readContent(m.raw); return c && !c.revoke && !c.edit && !c.react && !db.one('SELECT 1 FROM map WHERE wa=? AND wa_id=?', id, m.id) && !db.one('SELECT 1 FROM sent WHERE wa_id=?', m.id) && !db.one('SELECT 1 FROM jobs WHERE key=? AND done=0', `wa|${id}|${m.id}`); });
+  const missing = (id, list) => list.filter((m) => { const c = readContent(m.raw); return c && !c.revoke && !c.edit && !c.react && !db.one('SELECT 1 FROM map WHERE wa=? AND wa_id IN (?,?)', id, m.id, exportId(m.at, c.text || c.media?.label)) && !db.one('SELECT 1 FROM sent WHERE wa_id=?', m.id) && !db.one('SELECT 1 FROM jobs WHERE key=? AND done=0', `wa|${id}|${m.id}`); });
   function addPast(id, list) {
     const at = now();
     db.tx(() => {
       db.run("DELETE FROM jobs WHERE wa=? AND done=1 AND key LIKE 'wa|%' AND NOT EXISTS (SELECT 1 FROM map WHERE map.wa=jobs.wa AND jobs.key='wa|'||map.wa||'|'||map.wa_id)", id);
       enqueue('hist', id, `hist1|${id}|${at}`, { note: `⏪ ${list.length === 1 ? 'הודעה קודמת אחת' : `${list.length} הודעות קודמות`} מוואטסאפ, מהישנה לחדשה` });
-      for (const m of list) enqueue('hist', id, `wa|${id}|${m.id}`, { id: m.id, fromMe: m.fromMe, authors: m.authors, author: m.author, at: m.at, raw: m.raw, past: true, reactions: m.reactions });
+      for (const m of list) enqueue('hist', id, `wa|${id}|${m.id}`, { id: m.id, fromMe: m.fromMe, authors: m.authors, author: m.author, at: m.at, raw: m.raw, content: m.content, file: m.file, past: true, reactions: m.reactions });
       enqueue('hist', id, `hist2|${id}|${at}`, { note: '⏩ סוף ההודעות הקודמות' });
     });
   }
@@ -201,6 +202,26 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     const l = ensure(id, chatName, isGroup); if (!l.on_) return 0;
     db.run('UPDATE links SET hist=1 WHERE wa=?', id); if (!l.space) enqueue('hist', id, `open|${id}|${l.gen}`, { open: true });
     addPast(id, left); db.log('info', 'ייבוא מוואטסאפ', `${l.name}: ${left.length}`); run('hist', id); return left.length;
+  }
+  /** What an export holds and the space does not. An export has no message ids, so what already passed is known by its words and its time. */
+  function newInExport(id, list) {
+    const rows = db.all("SELECT m.wa_id, m.snippet, m.at, j.dir FROM map m LEFT JOIN jobs j ON j.key='wa|'||m.wa||'|'||m.wa_id WHERE m.wa=? AND m.wa_id<>''", id), ids = new Set(rows.map((r) => r.wa_id)), words = new Map();
+    for (const r of rows) if (!r.wa_id.startsWith('zip-')) words.set(r.snippet, [...(words.get(r.snippet) || []), r]);
+    const left = [];
+    for (const m of list.toReversed()) {
+      if (ids.has(m.id)) continue;
+      const same = words.get(snippet(m.text || m.file?.label)) || [], i = same.findIndex((r) => (r.dir === 'hist' ? m.at <= r.at : Math.abs(r.at - m.at) < 10 * MIN)); if (i >= 0) { same.splice(i, 1); continue; }
+      if (!db.one('SELECT 1 FROM jobs WHERE key=? AND done=0', `wa|${id}|${m.id}`)) left.push(m);
+    }
+    return left.reverse();
+  }
+  function fromExport(id, list, zip) {
+    const l = link(id); if (!l?.space) throw new Error('לשיחה הזאת עוד אין מרחב'); if (!l.on_) throw new Error('השיחה כבויה. קודם מדליקים אותה');
+    const left = newInExport(id, list); if (!left.length) return 0;
+    const ask = db.one('SELECT payload FROM jobs WHERE done=0 AND key=?', `hist|${id}`); if (ask) db.run('DELETE FROM jobs WHERE key=?', `hist|${id}`); // a phone that does not answer must not hold up a file that is here
+    addPast(id, left.map((m) => ({ id: m.id, fromMe: false, authors: [], author: m.author, at: m.at, content: { text: m.text, ...(m.file ? { media: m.file } : {}) }, ...(m.file ? { file: { zip, name: m.file.name } } : {}) })));
+    if (ask) enqueue('hist', id, `hist|${id}`, JSON.parse(ask.payload));
+    db.log('info', 'ייבוא מקובץ', `${l.name}: ${left.length}`); run('hist', id); return left.length;
   }
   /** The group got another name in WhatsApp: its space gets it too. */
   function renamed({ id, name }) {
@@ -244,7 +265,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       try { await withLock(l.space, () => gc.rename(l.space, p.rename.slice(0, 128))); } catch (e) { if (p.tries >= 3) e.permanent = true; throw e; } // a name must not hold up the messages behind it
       db.run('UPDATE links SET name=? WHERE wa=?', p.rename, id); db.log('info', 'שם המרחב שונה', p.rename); return;
     }
-    const c = readContent(p.raw); if (!c) return;
+    const c = p.content || readContent(p.raw); if (!c) return;
     const author = (p.fromMe ? settings().myName || wa.myName() || 'אני' : p.author || 'וואטסאפ') + (p.past ? ` · ${date(p.at)}` : '');
     for (const j of c.mentions || []) { const n = (wa.isMe(j) && gc.status().account?.name) || wa.nameOf([j]); if (n) c.text = c.text.replaceAll(`@${j.split('@')[0]}`, `@${n}`); }
     if (c.revoke || c.edit) {
@@ -270,11 +291,11 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (c.media.size > MAX_CHAT) note = `[${c.media.label} גדול מ-200MB ולא הועבר]`;
       else {
         try {
-          const f = await forChat(await wa.download(p.raw), c.media, p.at);
+          const f = await forChat(await (p.file ? readExported(p.file.zip, p.file.name).catch((e) => { throw Object.assign(e, { statusCode: 410 }); }) : wa.download(p.raw)), c.media, p.at);
           if (f.note) note = f.note; else file = f;
         } catch (e) {
           if (![403, 404, 410].includes(e.output?.statusCode ?? e.statusCode) && p.tries < 4) throw e;
-          note = `[${c.media.label}: לא הצלחתי להוריד מוואטסאפ]`; db.log('error', 'הורדה מוואטסאפ', e.message);
+          note = `[${c.media.label}: ${p.file ? 'לא הצלחתי לקרוא מקובץ הייצוא' : 'לא הצלחתי להוריד מוואטסאפ'}]`; db.log('error', p.file ? 'ייבוא מקובץ' : 'הורדה מוואטסאפ', e.message);
         }
       }
       if (file) { try { attachment = await gc.upload(l.space, file, asBot); } catch (e) { if (!e.permanent || e.status === 404) throw e; note = `[${c.media.label}: גוגל צ'אט לא קיבל את הקובץ]`; db.log('error', 'העלאה לצ\'אט', e.message); } }
@@ -380,7 +401,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     const mentions = [];
     if (l.is_group && text.includes('@')) text = splitTags(text, await wa.members(id).catch(() => [])).map((t) => { if (!t.id) return t.text; if (!mentions.includes(t.id)) mentions.push(t.id); return `@${t.id.split('@')[0]}`; }).join('');
     const q = db.one('SELECT * FROM map WHERE chat_name=?', m.quotedMessageMetadata?.name || '') || (m.threadReply && db.one('SELECT * FROM map WHERE thread=? ORDER BY at LIMIT 1', m.thread?.name || '')) || null;
-    let quoted = q?.wa_id ? { key: { remoteJid: id, id: q.wa_id, fromMe: !!q.from_me, ...(l.is_group && !q.from_me ? { participant: JSON.parse(q.author || '[]').at(-1) } : {}) }, message: { conversation: q.snippet || 'הודעה' } } : undefined;
+    let quoted = q?.wa_id && !q.wa_id.startsWith('zip-') ? { key: { remoteJid: id, id: q.wa_id, fromMe: !!q.from_me, ...(l.is_group && !q.from_me ? { participant: JSON.parse(q.author || '[]').at(-1) } : {}) }, message: { conversation: q.snippet || 'הודעה' } } : undefined;
     const out = [], body = [head, text].filter(Boolean).join('\n');
     const captioned = items.findIndex((i) => !i.solo);
     if (captioned < 0) out.push({ text: text || !items.length ? body : head ? `${items[0].solo} מאת ${head}` : '' });
@@ -454,7 +475,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (!gc.ready()) return;
       if (!filled && settings().history && wa.ready()) { // chats opened before this version, or before the switch was turned on
         filled = true;
-        for (const l of db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 AND hist=0')) { const m = db.one("SELECT wa_id, from_me, at FROM map WHERE wa=? AND wa_id<>'' ORDER BY at LIMIT 1", l.wa); if (m) askHistory(l, { jid: l.wa, id: m.wa_id, fromMe: !!m.from_me, at: m.at }); }
+        for (const l of db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 AND hist=0')) { const m = db.one("SELECT wa_id, from_me, at FROM map WHERE wa=? AND wa_id<>'' AND wa_id NOT LIKE 'zip-%' ORDER BY at LIMIT 1", l.wa); if (m) askHistory(l, { jid: l.wa, id: m.wa_id, fromMe: !!m.from_me, at: m.at }); }
       }
       const links = db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 ORDER BY last_at DESC'), due = new Map();
       if (now() - lastList > 6000) {
@@ -477,7 +498,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   }
 
   return {
-    fromWhatsApp, fromGroup, fromHistory, renamed, tick,
+    fromWhatsApp, fromGroup, fromHistory, fromExport, newInExport, renamed, tick,
     start() { timer = setInterval(() => tick(), 3000); },
     stop() { clearInterval(timer); return Promise.allSettled([...running.values()]); },
     async idle() { while (running.size) await Promise.allSettled([...running.values()]); },

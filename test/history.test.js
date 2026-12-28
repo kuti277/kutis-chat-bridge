@@ -71,3 +71,14 @@ test('what the phone sends after linking opens a space for every chat, in order,
   assert.deepEqual(mine.map((m) => m.text), ['⏪ 3 הודעות קודמות מוואטסאפ, מהישנה לחדשה', '*יוסי · 12.3.2026, 14:05*\nראשונה 😀', '*יוסי · 12.3.2026, 14:06*\nשנייה\n_תגובות: 👍 אני_', '*יוסי · 12.3.2026, 14:07*', '⏩ סוף ההודעות הקודמות']); assert.equal(mine[3].attachment.length, 1);
   const n = r.g.messages.length; ev.emit('messaging-history.set', { syncType: 2, contacts: [], messages: [W('77@lid', 'M1', { conversation: 'ראשונה 😀' }, 0)] }); await wait(80); await r.settle(); assert.equal(r.g.messages.length, n); assert.equal(r.wa.sent.length, 0); await wa.stop();
 });
+
+test('messages that a member shared when this number was added to a group reach its space', async () => {
+  const r = rig(), at = Math.floor(OLD / 1000); let ev, asked, wa;
+  const socket = (c) => { ev = new EventEmitter(); asked = c.autoImportGroupHistory; return { ev, user: { id: '972500000000:3@s.whatsapp.net' }, connect: async () => {}, disconnect: async () => {}, groupFetchAllParticipating: async () => ({ '1@g.us': { id: '1@g.us', subject: 'משפחה', participants: [] } }), groupMetadata: async () => { throw new Error('left'); } }; };
+  const wait = (ms) => new Promise((ok) => { setTimeout(ok, ms); }); wa = createWa({ db: r.db, file: join(mkdtempSync(join(tmpdir(), 'kcb-s-')), 's.db'), socket, calm: 30, onMessage() {}, onHistory: (x) => r.b.fromHistory(x) });
+  await wa.connect(); ev.emit('connection.update', { connection: 'open' }); await wait(30); assert.equal(asked, true);
+  const M = (id, text, s, more) => ({ key: { remoteJid: '1@g.us', id, fromMe: false, participant: '9@lid' }, message: { conversation: text }, messageTimestamp: at + s, pushName: 'דנה', ...more });
+  ev.emit('messaging-history.set', { chats: [], contacts: [], messages: [M('Z', 'תשובה לבקשה', 9)] }); await wait(60); await r.settle(); assert.equal(r.g.messages.length, 0);
+  const info = { groupHistoryIndividualMessageInfo: { bundleMessageKey: { id: 'B' } } }; ev.emit('messaging-history.set', { chats: [], contacts: [], messages: [M('B2', 'שנייה', 60, info), M('B1', 'ראשונה', 0, info)] }); await wait(80); await r.settle();
+  assert.deepEqual(r.texts().slice(1, 3), ['*דנה · 12.3.2026, 14:05*\nראשונה', '*דנה · 12.3.2026, 14:06*\nשנייה']); await wa.stop();
+});

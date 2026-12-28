@@ -65,6 +65,9 @@ export async function forWhatsApp(buf, mimeType, name = '') {
   if (/^image\/(jpeg|png)$/.test(mime) && buf.length < 16 * MB) return { content: { image: buf, mimetype: mime } };
   if (mime === 'video/mp4' && buf.length < 100 * MB) return { content: { video: buf, mimetype: mime } };
   if (/^video\//.test(mime) && buf.length < 100 * MB) { const mp4 = await ffmpeg(buf, mime, 'mp4', [...MP4, '-c:a', 'aac']); if (mp4 && mp4.length < 100 * MB) return { content: { video: mp4, mimetype: 'video/mp4' } }; }
+  if (/^audio\//.test(mime) && /^UserRecording/.test(name)) { // recorded inside Chat: arrives as a recording, not as a music file
+    const ogg = await ffmpeg(buf, mime, 'ogg', ['-vn', '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '32k']); if (ogg && ogg.length < 16 * MB) return { content: { audio: ogg, mimetype: 'audio/ogg; codecs=opus', ptt: true }, solo: 'הקלטה' };
+  }
   if (/^audio\/(mpeg|mp4|aac|ogg|x-m4a)$/.test(mime) && buf.length < 16 * MB) return { content: { audio: buf, mimetype: mime === 'audio/ogg' ? 'audio/ogg; codecs=opus' : mime === 'audio/x-m4a' ? 'audio/mp4' : mime }, solo: 'קובץ שמע' };
   return doc;
 }

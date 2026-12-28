@@ -30,7 +30,7 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onRename = (
       if (!auth.state.creds?.me) db.set('wa_desktop', true); // only a desktop app is given the whole history; what a linked device said about itself stays as it was
       const s = sock = socket({
         auth: auth.state, logger: quiet, autoConnect: false, browser: Browsers.windows(db.get('wa_desktop') ? 'Desktop' : 'KUTIS Chat Bridge'), ...(version ? { version } : {}),
-        syncFullHistory: !!db.get('wa_desktop'), shouldSyncHistoryMessage: () => true, markOnlineOnConnect: false,
+        syncFullHistory: !!db.get('wa_desktop'), shouldSyncHistoryMessage: () => true, autoImportGroupHistory: true, markOnlineOnConnect: false,
         shouldIgnoreJid: (jid) => /@(broadcast|newsletter)$/.test(jid || ''),
         cachedGroupMetadata: async (jid) => groups.get(jid),
       });
@@ -75,7 +75,7 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onRename = (
   function named(id, name, changed = false) { const all = db.get('wa_names', {}), old = all[id]; if (old === name) return; all[id] = name; db.set('wa_names', all); if (changed || old) onRename({ id, name }); }
   /** Right after linking the phone sends its chats in parts, newest part first. They are kept until it is quiet, and then handed over chat by chat in order. */
   function keepPast(h) {
-    if (h && ![0, 2, 3].includes(h.syncType)) return;
+    if (h && ![0, 2, 3].includes(h.syncType) && !h.messages?.some((m) => m.groupHistoryIndividualMessageInfo)) return; // the last kind: what a member shared when this number was added to a group
     if (h) db.tx(() => { for (const m of h.messages || []) if (m.message && m.key?.id && CHAT.test(m.key.remoteJid) && !m.key.remoteJid.startsWith('0@')) db.run('INSERT OR IGNORE INTO past VALUES(?,?,?,?)', m.key.remoteJid, m.key.id, Number(m.messageTimestamp || 0), JSON.stringify(m, BufferJSON.replacer)); });
     clearTimeout(pastTimer); if (db.one('SELECT 1 FROM past')) { pastTimer = setTimeout(() => { givePast().catch((e) => db.log('error', 'ייבוא מוואטסאפ', e.message)); }, calm); pastTimer.unref?.(); }
   }
