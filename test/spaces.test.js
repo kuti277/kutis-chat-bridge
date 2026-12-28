@@ -45,3 +45,10 @@ test('while whatsapp is away the new chat waits, also through a restart of the l
   r.wa.online = true; r.wa.lookFail = true; await r.turn(); assert.equal(r.wa.sent.length, 0); r.wa.lookFail = false; r.later(70_000); await r.turn(); assert.equal(r.wa.sent.length, 1);
   r.settings.privateChats = false; const t = r.space('0501112222 '); r.write(t, 'כבוי'); await r.turn(); assert.equal(r.texts(t).length, 1);
 });
+test('any other new space I write in gets one whatsapp group with my phone, and both sides pass', async () => {
+  const r = rig(); r.settings.chatGroups = true; const old = r.space('ישן'); await r.turn(); r.later(130_000); const s = r.space('דנה'); r.write(s, 'לפני המספר'); r.write(old, 'א'); await r.turn(); assert.equal(r.wa.opened, undefined);
+  r.settings.relayPhone = '972507777777'; await r.turn(); assert.deepEqual(r.wa.opened, [{ name: 'דנה', phone: '972507777777' }]); assert.deepEqual(r.wa.sent.map((x) => [x.jid, x.content.text]), [['901@g.us', '*אני בגוגל*\nלפני המספר']]);
+  await r.b.fromWhatsApp({ ids: ['901@g.us'], id: 'A', fromMe: false, authors: ['972507777777@s.whatsapp.net'], author: 'קותי', isGroup: true, chatName: 'דנה', at: Date.now(), raw: { key: { id: 'A', remoteJid: '901@g.us' }, message: { conversation: 'מהטלפון' } } }); await r.turn(); assert.equal(r.texts(s).at(-1), '*קותי*\nמהטלפון'); assert.equal(r.wa.sent.length, 1); assert.equal(r.g.spaces.length, 2);
+  const t = r.space('זר'); r.write(t, 'היי', 'users/66'); r.later(70_000); await r.turn(); assert.equal(r.wa.opened.length, 1);
+  r.wa.groupFail = true; r.write(t, 'אני'); await r.turn(); await r.turn(); assert.equal(r.wa.opened.length, 2); r.wa.groupFail = false; r.later(300_000); await r.turn(); assert.equal(r.wa.opened.length, 3); assert.match(r.wa.sent.at(-1).content.text, /אני$/);
+});

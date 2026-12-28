@@ -21,7 +21,7 @@ const HOME = process.env.KUTIS_HOME || join(homedir(), 'KUTIS-Chat-Bridge');
 const VERSION = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
-const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, history: true, relay: false, relayGroups: false, relayPhone: '', myName: '', members: [] };
+const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, history: true, relay: false, relayGroups: false, chatGroups: true, relayPhone: '', myName: '', members: [] };
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
 
 export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail } = {}) {
@@ -75,7 +75,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     }),
     'POST settings': (b) => bad(async () => {
       const s = { ...settings };
-      for (const k of ['active', 'groups', 'privateChats', 'namesInPrivate', 'history', 'relay', 'relayGroups']) if (k in b) s[k] = !!b[k];
+      for (const k of ['active', 'groups', 'privateChats', 'namesInPrivate', 'history', 'relay', 'relayGroups', 'chatGroups']) if (k in b) s[k] = !!b[k];
       if ('relayPhone' in b) {
         s.relayPhone = phoneOf(b.relayPhone); if (b.relayPhone && !s.relayPhone) throw new Error('מספר הטלפון לא תקין');
         if (s.relayPhone && s.relayPhone === wa.status().me) throw new Error('זה המספר שמחובר לגשר. צריך את המספר השני שלך');

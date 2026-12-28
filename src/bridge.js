@@ -70,20 +70,23 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   /** How WhatsApp points at a message inside the group: written there by the bridge, or by the regular phone. */
   const inGroup = (r) => ({ remoteJid: r.grp, id: r.id, fromMe: !!r.own, ...(r.own ? {} : { participant: JSON.parse(r.author).at(-1) }) });
   function toPhone(l, m, c) {
-    const s = settings(); if (!s.relay || !s.relayPhone || (l.is_group && !s.relayGroups) || l.wa === `${s.relayPhone}@s.whatsapp.net`) return;
+    const s = settings(); if (!s.relay || !s.relayPhone || (l.is_group && !s.relayGroups) || l.made || l.wa === `${s.relayPhone}@s.whatsapp.net`) return;
     const open = db.one('SELECT 1 FROM relay WHERE wa=?', l.wa); if (!open && (m.fromMe || c.revoke || c.edit || c.react)) return; // a group opens when someone writes to me
     enqueue('relay', l.wa, `relay|${l.wa}|${m.id}`, { id: m.id, fromMe: m.fromMe, authors: m.authors, author: m.author, raw: m.raw }); run('relay', l.wa);
   }
   async function openRelay(l) {
     const { relayPhone } = settings();
     if (l.is_group && await wa.inGroup(l.wa, relayPhone)) return null; // the regular phone sees this group anyway
-    // many new groups in a row are what gets a number blocked
-    const today = db.one('SELECT COUNT(*) n FROM relay WHERE at>?', now() - DAY).n, wait = today >= 30 ? 60 * MIN : groupNext - now(); if (wait > 0) throw Object.assign(new Error('ממתין לפתיחת קבוצה'), { wait, early: true });
-    groupNext = now() + MIN;
-    const g = await wa.openGroup(l.name, relayPhone); db.run('INSERT OR REPLACE INTO relay VALUES(?,?,?)', l.wa, g.id, now()); db.log('info', 'קבוצה לטלפון שלי', l.name);
+    return newGroup(l.name, (id) => db.run('INSERT OR REPLACE INTO relay VALUES(?,?,?)', l.wa, id, now()));
+  }
+  /** Many new groups in a row are what gets a number blocked: one a minute, thirty a day. */
+  async function newGroup(name, save) {
+    const { relayPhone } = settings(), made = db.get('groups_made', []).filter((at) => at > now() - DAY), wait = made.length >= 30 ? 60 * MIN : groupNext - now(); if (wait > 0) throw Object.assign(new Error('ממתין לפתיחת קבוצה'), { wait, early: true });
+    groupNext = now() + MIN; db.set('groups_made', [...made, now()]);
+    const g = await wa.openGroup(name, relayPhone); save(g.id); db.log('info', 'קבוצה לטלפון שלי', name);
     if (!g.inside) {
-      if (g.invite) await deliver(`${relayPhone}@s.whatsapp.net`, { text: `קבוצה חדשה לשיחה עם ${bold(l.name)}. כדי להצטרף:\n${g.invite}` }, waId(`invite|${g.id}`));
-      db.log('error', 'קבוצה לטלפון שלי', `${l.name}: וואטסאפ לא צירף את המספר שלך, ונשלח אליו קישור הצטרפות. כדי שזה יקרה לבד, שומרים את המספר של הגשר באנשי הקשר בטלפון הרגיל`);
+      if (g.invite) await deliver(`${relayPhone}@s.whatsapp.net`, { text: `קבוצה חדשה: ${bold(name)}. כדי להצטרף:\n${g.invite}` }, waId(`invite|${g.id}`)).catch((e) => db.log('error', 'קבוצה לטלפון שלי', e.message));
+      db.log('error', 'קבוצה לטלפון שלי', `${name}: וואטסאפ לא צירף את המספר שלך, ונשלח אליו קישור הצטרפות. כדי שזה יקרה לבד, שומרים את המספר של הגשר באנשי הקשר בטלפון הרגיל`);
     }
     return g.id;
   }
@@ -232,7 +235,8 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   const isOwn = (m) => m.clientAssignedMessageId?.startsWith(OWN_ID) || m.sender?.type === 'BOT' || !!db.one('SELECT 1 FROM map WHERE chat_name=?', m.name);
 
   /**
-   * A new space that is named after a phone number starts a WhatsApp chat with that number.
+   * A new space that is named after a phone number starts a WhatsApp chat with that number. Any other new space gets a
+   * WhatsApp group with the owner's regular phone, once that number is saved.
    * Two limits keep strangers from sending through this number: spaces that were there before are left alone, and
    * nothing starts until the connected account itself has written in the space.
    */
@@ -247,26 +251,34 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       let r = rooms.list[s.name];
       if (!r) r = rooms.list[s.name] = settling ? { n: name, old: 1 } : { n: name, from: since, go: 1 };
       else if (r.n !== name) r = rooms.list[s.name] = { n: name, from: r.bad ? r.from : since, go: 1 };
-      const phone = phoneName(name); if (r.old || !phone) continue;
-      if (!settings().privateChats) { r.from = now(); continue; }
+      const phone = phoneName(name), set = settings(); if (r.old) continue;
+      if (phone ? !set.privateChats : !set.chatGroups || !set.relayPhone) continue;
       if (s.lastActiveTime && s.lastActiveTime > (r.t || '')) { r.t = s.lastActiveTime; r.go = 1; }
       if (!r.go || !wa.ready() || r.next > now()) continue;
-      try { await startChat(s, name, phone, r, acc); r.go = 0; } catch (e) { r.next = now() + MIN; db.log('error', 'שיחה חדשה מצ\'אט', `${name}: ${e.message}`); }
+      try { await (phone ? startChat(s, name, phone, r, acc) : startGroup(s, name, r, acc)); r.go = r.bad = 0; } catch (e) { if (e.bad) { r.bad = 1; r.go = 0; continue; } if (e.early) { r.next = now() + e.wait; continue; } r.fails = (r.fails || 0) + 1; r.next = now() + Math.min(60, 2 ** (r.fails - 1)) * MIN; db.log('error', 'שיחה חדשה מצ\'אט', `${name}: ${e.message}`); }
       if (r.done) delete rooms.list[s.name];
     }
     roomsAt = now(); if (first || JSON.stringify(rooms.list) !== before || now() - rooms.at > MIN) { rooms.at = now(); db.set('rooms', rooms); }
   }
-  async function startChat(s, name, phone, r, acc) {
+  /** Has the connected account itself written here since the space was first seen? */
+  async function iWrote(s, r, acc) {
     const written = (await withLock(s.name, () => gc.list(s.name, new Date(r.from).toISOString()))).filter((m) => !isOwn(m) && !m.deleteTime);
     const mail = gc.status().account?.email || '-', me = (who) => who === `users/${acc}` || !!db.one('SELECT 1 FROM members WHERE space=? AND id=? AND email=?', s.name, String(who).slice(6), mail);
-    if (!written.some((m) => me(m.sender?.name))) return;
+    return written.some((m) => me(m.sender?.name));
+  }
+  const linkTo = (s, id, name, r, isGroup) => { ensure(id, name, isGroup); db.run('UPDATE links SET space=?, name=?, cursor=?, uri=?, as_bot=0, on_=1, last_at=? WHERE wa=?', s.name, name, new Date(r.from).toISOString(), s.spaceUri || `https://chat.google.com/app/chat/${s.name.split('/')[1]}`, now(), id); r.done = 1; };
+  async function startGroup(s, name, r, acc) {
+    if (!await iWrote(s, r, acc)) return;
+    const id = await newGroup(name, (x) => { linkTo(s, x, name, r, true); db.run('UPDATE links SET made=1, hist=1 WHERE wa=?', x); });
+    await pollSpace(link(id)).catch(() => db.run('UPDATE links SET last_at=? WHERE wa=?', now(), id));
+  }
+  async function startChat(s, name, phone, r, acc) {
+    if (!await iWrote(s, r, acc)) return;
     const jid = await wa.lookup(phone);
-    if (!jid) { r.bad = 1; await note(s.name, '', `⚠️ למספר ${name} אין וואטסאפ, וההודעה לא נשלחה. אפשר לתקן את המספר בשם המרחב.`); return; }
+    if (!jid) { await note(s.name, '', `⚠️ למספר ${name} אין וואטסאפ, וההודעה לא נשלחה. אפשר לתקן את המספר בשם המרחב.`); throw Object.assign(new Error('אין וואטסאפ'), { bad: true }); }
     const id = resolve([jid]), l = link(id);
     if (l?.space && await gc.exists(l.space)) { await note(s.name, '', `⚠️ כבר יש שיחה עם המספר הזה, במרחב "${l.name}", וההודעה מכאן לא נשלחה. ${l.uri || ''}`.trim()); return; }
-    ensure(id, name, false);
-    db.run('UPDATE links SET space=?, name=?, cursor=?, uri=?, as_bot=0, on_=1, last_at=? WHERE wa=?', s.name, name, new Date(r.from).toISOString(), s.spaceUri || `https://chat.google.com/app/chat/${s.name.split('/')[1]}`, now(), id);
-    r.done = 1; db.log('info', 'שיחה חדשה מצ\'אט', name);
+    linkTo(s, id, name, r, false); db.log('info', 'שיחה חדשה מצ\'אט', name);
     await pollSpace(link(id)).catch(() => db.run('UPDATE links SET last_at=? WHERE wa=?', now(), id));
     await note(s.name, id, '✅ השיחה מחוברת לוואטסאפ. מה שכותבים כאן נשלח למספר הזה. אפשר לשנות את שם המרחב לשם של האדם.').catch((e) => db.log('error', 'שיחה חדשה מצ\'אט', e.message));
   }
