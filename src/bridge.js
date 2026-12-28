@@ -204,7 +204,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   }
   /** The group got another name in WhatsApp: its space gets it too. */
   function renamed({ id, name }) {
-    const l = link(id), n = cleanName(name); if (!active() || !l?.on_ || !n || n === l.name) return false;
+    const l = link(id), n = cleanName(name); if (!active() || !l?.on_ || !n || n.replace(/[\ufe0e\ufe0f\u200d\s]+/g, '') === l.name.replace(/[\ufe0e\ufe0f\u200d\s]+/g, '')) return false;
     if (!l.space) { db.run('UPDATE links SET name=? WHERE wa=?', n, id); return true; }
     enqueue('wa2gc', id, `name|${id}|${now()}|${n}`, { rename: n }); run('wa2gc', id); return true;
   }

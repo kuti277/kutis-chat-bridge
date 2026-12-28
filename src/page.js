@@ -19,8 +19,8 @@ export function rows() {
 
 /** The name of every space in the side list. The home page lists the same spaces again, without a name there. */
 export function names() {
-  const out = {};
-  for (const e of document.querySelectorAll('[role=listitem][data-group-id^="space/"]')) if (!e.dataset.topicId) out[e.dataset.groupId.split('/')[1]] ||= e.querySelector('bdi')?.textContent.trim() || '';
+  const out = {}; const read = (n) => (n.nodeType === 3 ? n.data : n.tagName === 'IMG' ? n.dataset.emoji || n.alt || '' : [...n.childNodes].map(read).join('')); // an emoji in a name is drawn as a picture
+  for (const e of document.querySelectorAll('[role=listitem][data-group-id^="space/"]')) if (!e.dataset.topicId) out[e.dataset.groupId.split('/')[1]] ||= e.querySelector('bdi') ? read(e.querySelector('bdi')).trim() : '';
   return out;
 }
 
@@ -102,5 +102,8 @@ export function composer() {
 }
 
 /** The name above the messages of the open space; pressing it opens the menu of the space. */
-export function title() { return [...document.querySelectorAll('[jsname=dfY7oc] bdi')].find((x) => !x.closest('[role=listitem]') && x.getBoundingClientRect().height > 0 && x.getBoundingClientRect().y < 150)?.textContent.trim() || ''; }
+export function title() {
+  const read = (n) => (n.nodeType === 3 ? n.data : n.tagName === 'IMG' ? n.dataset.emoji || n.alt || '' : [...n.childNodes].map(read).join('')); // an emoji in a name is drawn as a picture
+  const e = [...document.querySelectorAll('[jsname=dfY7oc] bdi')].find((x) => !x.closest('[role=listitem]') && x.getBoundingClientRect().height > 0 && x.getBoundingClientRect().y < 150); return e ? read(e).trim() : '';
+}
 export function titlePlace() { const e = [...document.querySelectorAll('[jsname=dfY7oc] bdi')].find((x) => !x.closest('[role=listitem]') && x.getBoundingClientRect().height > 0 && x.getBoundingClientRect().y < 150); if (!e) return null; e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }
