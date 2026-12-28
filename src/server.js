@@ -34,7 +34,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   db.cleanup(); const timer = setInterval(db.cleanup, 3_600_000); timer.unref();
 
   let bridge;
-  const wa = waFactory({ db, file: join(data, 'wa-session.db'), onMessage: (m) => bridge.fromWhatsApp(m), onGroup: (g) => bridge.fromGroup(g), onOpen: () => bridge.tick() });
+  const wa = waFactory({ db, file: join(data, 'wa-session.db'), onMessage: (m) => bridge.fromWhatsApp(m), onGroup: (g) => bridge.fromGroup(g), onRename: (g) => bridge.renamed(g), onHistory: (h) => bridge.fromHistory(h), onOpen: () => bridge.tick() });
   const official = createGoogle({ db, ...(googleFetch ? { fetch: googleFetch } : {}) }), gmail = gmailFactory({ db, dir: data, screen: local ? null : screen });
   const window = () => gmail.status().available && (local || screen.available()); // a server needs a virtual screen for the sign-in
   // two ways into Google Chat: a separate browser signed in to any account, or the official connection of a Workspace account
@@ -70,6 +70,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   const api = {
     'GET state': () => ({
       wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: window(), screen: !local }, settings, problem: bridge.problem(), password: !!password || setup, local, version: VERSION,
+      past: db.one("SELECT COUNT(*) n FROM jobs WHERE done=0 AND dir='hist'").n, pastSaved: db.one('SELECT COUNT(*) n FROM past').n,
       waiting: db.one('SELECT COUNT(*) n FROM jobs WHERE done=0').n, chats: db.one('SELECT COUNT(*) n FROM links WHERE space IS NOT NULL').n,
       today: Object.fromEntries(db.all('SELECT dir, COUNT(*) n FROM jobs WHERE done=1 AND error IS NULL AND at>? GROUP BY dir', new Date().setHours(0, 0, 0, 0)).map((r) => [r.dir, r.n])),
     }),
@@ -92,6 +93,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       settings = s; db.set('settings', s); return s;
     }),
     'POST wa/connect': async () => { wa.connect(); await new Promise((r) => { setTimeout(r, 300); }); return wa.status(); },
+    'POST wa/import': async () => { await wa.logout(); wa.connect(); return wa.status(); }, // the phone sends its whole history only to a device that was just linked
     'POST wa/logout': async () => { await wa.logout(); return wa.status(); },
     'POST google/mode': (b) => bad(async () => { if (b.mode !== 'browser' && b.mode !== 'official') throw new Error('אפשרות לא מוכרת'); if (b.mode === 'browser' && !window()) throw new Error('בשרת הזה חסרים הרכיבים לחיבור דרך הדפדפן'); if (b.mode !== mode()) { db.set('g_mode', b.mode); if (b.mode === 'official') await gmail.pause(); } return {}; }),
     'POST google/signin': () => bad(async () => { if (!window()) throw new Error('בשרת הזה חסרים הרכיבים לחיבור דרך הדפדפן'); await gmail.signIn(); return gmail.status(); }),

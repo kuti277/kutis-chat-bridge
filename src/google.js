@@ -124,6 +124,7 @@ export function createGoogle({ db, fetch: http = fetch, gap = 1100 }) {
     async createSpace({ name, requestId, external }) {
       return json('POST', '/v1/spaces:setup', { what: 'יצירת מרחב', body: { requestId, space: { spaceType: 'SPACE', displayName: name, ...(external ? { externalUserAllowed: true } : {}) } } });
     },
+    rename: (space, name) => json('PATCH', `/v1/${space}`, { what: 'שינוי שם המרחב', query: { updateMask: 'displayName' }, body: { displayName: name } }),
     addMember: (space, email) => json('POST', `/v1/${space}/members`, { what: `הוספת ${email}`, body: { member: { name: `users/${email}`, type: 'HUMAN' } } }),
     addApp: (space) => json('POST', `/v1/${space}/members`, { what: 'הוספת האפליקציה למרחב', body: { member: { name: 'users/app', type: 'BOT' } } }),
     exists: (space) => request('GET', `/v1/${space}`).then(() => true, (e) => { if (e.status === 404 || e.status === 403) return false; throw e; }),

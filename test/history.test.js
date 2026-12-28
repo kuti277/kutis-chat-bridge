@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { proto } from '@whiskeysockets/baileys';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,4 +56,18 @@ test('the phone is asked page by page, under either id of the chat, and silence 
   assert.equal((await wa.history(['55@lid'], now, 30)).length, 30);
   silent = true; asked.length = 0; assert.equal((await wa.history([PN, '55@lid'], now, 30)).length, 30); assert.equal(asked[1][0], '55@lid'); // "nothing" under one id is not the last word
   mute = true; await assert.rejects(wa.history(['55@lid'], now, 100), /הטלפון/); await wa.stop();
+});
+
+test('what the phone sends after linking opens a space for every chat, in order, with media and reactions, and only once', async () => {
+  const r = rig(), at = Math.floor(OLD / 1000), W = (jid, id, message, s, more = {}) => proto.WebMessageInfo.fromObject({ key: { remoteJid: jid, id, fromMe: false, ...more.key }, message, messageTimestamp: at + s, pushName: 'דנה', reactions: more.reactions }); let ev, wa;
+  const socket = (c) => { ev = new EventEmitter(); assert.equal(c.browser[1], 'Desktop'); assert.equal(c.syncFullHistory, true); return { ev, user: { id: '972500000000:3@s.whatsapp.net', lid: '5:3@lid' }, connect: async () => {}, disconnect: async () => {}, signalRepository: { lidMapping: { getPNForLID: async (l) => (l === '77@lid' ? '972501112222:0@s.whatsapp.net' : null) } }, groupFetchAllParticipating: async () => ({ '1@g.us': { id: '1@g.us', subject: 'משפחה', participants: [] } }), groupMetadata: async () => { throw new Error('left'); } }; };
+  const wait = (ms) => new Promise((ok) => { setTimeout(ok, ms); });
+  wa = createWa({ db: r.db, file: join(mkdtempSync(join(tmpdir(), 'kcb-h-')), 's.db'), socket, calm: 30, onMessage() {}, onHistory: (h) => r.b.fromHistory(h) });
+  await wa.connect(); ev.emit('connection.update', { connection: 'open' }); await wait(30); r.wa.files.set('M3', Buffer.from('קול'));
+  ev.emit('messaging-history.set', { syncType: 0, contacts: [{ id: '77@lid', name: 'יוסי' }], messages: [W('77@lid', 'M3', { audioMessage: { url: 'u', mimetype: 'audio/mpeg', ptt: true, mediaKey: Buffer.alloc(32, 7) } }, 120), W('1@g.us', 'G1', { conversation: 'בקבוצה' }, 5, { key: { participant: '9@lid' } }), W('2@g.us', 'X1', { conversation: 'עזבתי' }, 5), W('status@broadcast', 'S1', { conversation: 'סטטוס' }, 5)] });
+  ev.emit('messaging-history.set', { syncType: 3, contacts: [], messages: [W('77@lid', 'M2', { conversation: 'שנייה' }, 60, { reactions: [{ text: '👍', key: { fromMe: true, remoteJid: '77@lid' } }] }), W('77@lid', 'M1', { conversation: 'ראשונה 😀' }, 0)] }); await wait(80);
+  assert.equal(r.db.one('SELECT COUNT(*) n FROM past').n, 0); await r.settle(); assert.deepEqual(r.g.spaces.map((s) => s.displayName).sort(), ['יוסי', 'משפחה']);
+  const S = r.g.spaces.find((s) => s.displayName === 'יוסי').name, mine = r.g.messages.filter((m) => m.name.startsWith(`${S}/`)); assert.equal(r.db.one('SELECT wa FROM links WHERE space=?', S).wa, PN);
+  assert.deepEqual(mine.map((m) => m.text), ['⏪ 3 הודעות קודמות מוואטסאפ, מהישנה לחדשה', '*יוסי · 12.3.2026, 14:05*\nראשונה 😀', '*יוסי · 12.3.2026, 14:06*\nשנייה\n_תגובות: 👍 אני_', '*יוסי · 12.3.2026, 14:07*', '⏩ סוף ההודעות הקודמות']); assert.equal(mine[3].attachment.length, 1);
+  const n = r.g.messages.length; ev.emit('messaging-history.set', { syncType: 2, contacts: [], messages: [W('77@lid', 'M1', { conversation: 'ראשונה 😀' }, 0)] }); await wait(80); await r.settle(); assert.equal(r.g.messages.length, n); assert.equal(r.wa.sent.length, 0); await wa.stop();
 });

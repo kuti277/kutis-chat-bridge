@@ -20,6 +20,7 @@ export function openDb(file) {
     CREATE TABLE IF NOT EXISTS relay(wa TEXT PRIMARY KEY, grp TEXT UNIQUE, at INTEGER);
     CREATE TABLE IF NOT EXISTS rmap(grp TEXT, id TEXT, wa_id TEXT, from_me INTEGER, author TEXT, snippet TEXT, at INTEGER, own INTEGER, PRIMARY KEY(grp, id));
     CREATE INDEX IF NOT EXISTS rmap_wa ON rmap(grp, wa_id);
+    CREATE TABLE IF NOT EXISTS past(jid TEXT, id TEXT, at INTEGER, raw TEXT, PRIMARY KEY(jid, id)); -- what the phone sends once, right after linking
     CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at INTEGER, level TEXT, what TEXT, detail TEXT);
   `);
   if (!db.prepare('PRAGMA table_info(links)').all().some((c) => c.name === 'hist')) db.exec('ALTER TABLE links ADD COLUMN hist INTEGER DEFAULT 0'); // earlier messages were already asked for

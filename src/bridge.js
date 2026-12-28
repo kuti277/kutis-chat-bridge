@@ -70,7 +70,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
         const type = a.contentType || 'application/octet-stream', buf = await gc.download(a.attachmentDataRef.resourceName, MAX_CHAT); files.push(await gc.upload(l.space, { buf, mime: type, name: a.contentName || `file.${{ 'video/mp4': 'mp4', 'video/webm': 'webm', 'image/jpeg': 'jpg', 'image/png': 'png', 'audio/mpeg': 'mp3' }[type] || 'bin'}` }, !!l.as_bot));
       } catch (e) { if (!e.permanent && tries < 4) throw e; text += `\n[הקובץ ${a.contentName || ''} לא הועתק]`; db.log('error', 'העתקה למרחב החדש', e.message); }
     }
-    for (const g of m.attachedGifs || []) text += `\n${g.uri}`;
+    for (const g of m.attachedGifs || []) { const f = await gif(g.uri); if (f) files.push(await gc.upload(l.space, f, !!l.as_bot)); else text += `\n${unreadable(g.uri)}`; }
     const parts = [...split(text).map((t, i) => ({ text: t, attachment: i ? undefined : files[0] })), ...files.slice(1).map((attachment) => ({ text: head, attachment }))];
     for (const [i, part] of parts.entries()) await withLock(l.space, async () => {
       const r = await gc.post(l.space, { id: chatId(`copy|${l.space}`, m.name, i), ...part, asBot: !!l.as_bot });
@@ -161,17 +161,13 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   /** Earlier messages wait in a line of their own, so new ones always go first. Chat cannot back-date a message, so each carries its date. */
   async function toHistory(id, p) {
     const l = link(id); if (!l?.on_) return;
+    if (p.open) { if (!l.space) await openSpace(l); return; }
     if (!l.space) throw Object.assign(new Error('המרחב עוד לא נפתח'), { wait: 5000, early: true });
     if (p.anchor) {
       let list; try { list = await wa.history([p.anchor.jid, id, ...db.all('SELECT id FROM alias WHERE wa=?', id).map((r) => r.id)], p.anchor, HISTORY); } catch (e) { throw Object.assign(e, { permanent: p.tries >= 8, wait: Math.min(360, 10 * 2 ** p.tries) * MIN }); }
-      list = list.filter((m) => { const c = readContent(m.raw); return c && !c.revoke && !c.edit && !c.react && !db.one('SELECT 1 FROM map WHERE wa=? AND wa_id=?', id, m.id) && !db.one('SELECT 1 FROM sent WHERE wa_id=?', m.id); });
+      list = missing(id, list);
       db.log('info', 'הודעות קודמות', `${l.name}: ${list.length}`); if (!list.length) return;
-      db.tx(() => {
-        enqueue('hist', id, `hist1|${id}`, { note: `⏪ ${list.length === 1 ? 'הודעה קודמת אחת' : `${list.length} הודעות קודמות`} מוואטסאפ, מהישנה לחדשה` });
-        for (const m of list) enqueue('hist', id, `wa|${id}|${m.id}`, { id: m.id, fromMe: m.fromMe, authors: m.authors, author: m.author, at: m.at, raw: m.raw, past: true, reactions: m.reactions });
-        enqueue('hist', id, `hist2|${id}`, { note: '⏩ סוף ההודעות הקודמות' });
-      });
-      return;
+      addPast(id, list); return;
     }
     if (p.note) { await note(l.space, id, p.note, !!l.as_bot); return; }
     if (p.copyFrom) {
@@ -186,6 +182,31 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     }
     if (p.copy) { await copyMessage(l, p.copy, p.tries); return; }
     await toChat(id, p);
+  }
+
+  const missing = (id, list) => list.filter((m) => { const c = readContent(m.raw); return c && !c.revoke && !c.edit && !c.react && !db.one('SELECT 1 FROM map WHERE wa=? AND wa_id=?', id, m.id) && !db.one('SELECT 1 FROM sent WHERE wa_id=?', m.id) && !db.one('SELECT 1 FROM jobs WHERE key=? AND done=0', `wa|${id}|${m.id}`); });
+  function addPast(id, list) {
+    const at = now();
+    db.tx(() => {
+      db.run("DELETE FROM jobs WHERE wa=? AND done=1 AND key LIKE 'wa|%' AND NOT EXISTS (SELECT 1 FROM map WHERE map.wa=jobs.wa AND jobs.key='wa|'||map.wa||'|'||map.wa_id)", id);
+      enqueue('hist', id, `hist1|${id}|${at}`, { note: `⏪ ${list.length === 1 ? 'הודעה קודמת אחת' : `${list.length} הודעות קודמות`} מוואטסאפ, מהישנה לחדשה` });
+      for (const m of list) enqueue('hist', id, `wa|${id}|${m.id}`, { id: m.id, fromMe: m.fromMe, authors: m.authors, author: m.author, at: m.at, raw: m.raw, past: true, reactions: m.reactions });
+      enqueue('hist', id, `hist2|${id}|${at}`, { note: '⏩ סוף ההודעות הקודמות' });
+    });
+  }
+  /** One chat out of what the phone sent right after linking. It gets a space even if nothing new was written in it. */
+  function fromHistory({ ids, isGroup, chatName, list }) {
+    const s = settings(); if (!active() || !s.history || (isGroup ? !s.groups : !s.privateChats) || db.one('SELECT 1 FROM relay WHERE grp=?', ids[0]) || (!isGroup && ids.some((x) => wa.isMe(x)))) return 0;
+    const id = resolve(ids), left = missing(id, list).slice(-HISTORY); if (!left.length) return 0;
+    const l = ensure(id, chatName, isGroup); if (!l.on_) return 0;
+    db.run('UPDATE links SET hist=1 WHERE wa=?', id); if (!l.space) enqueue('hist', id, `open|${id}|${l.gen}`, { open: true });
+    addPast(id, left); db.log('info', 'ייבוא מוואטסאפ', `${l.name}: ${left.length}`); run('hist', id); return left.length;
+  }
+  /** The group got another name in WhatsApp: its space gets it too. */
+  function renamed({ id, name }) {
+    const l = link(id), n = cleanName(name); if (!active() || !l?.on_ || !n || n === l.name) return false;
+    if (!l.space) { db.run('UPDATE links SET name=? WHERE wa=?', n, id); return true; }
+    enqueue('wa2gc', id, `name|${id}|${now()}|${n}`, { rename: n }); run('wa2gc', id); return true;
   }
 
   /** A group I was just added to gets its space right away, before anyone writes. */
@@ -218,6 +239,11 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   async function toChat(id, p) {
     let l = link(id); if (!l?.on_) return;
     if (p.open) { if (!l.space) await openSpace(l); return; }
+    if (p.rename) {
+      if (!l.space) return;
+      try { await withLock(l.space, () => gc.rename(l.space, p.rename.slice(0, 128))); } catch (e) { if (p.tries >= 3) e.permanent = true; throw e; } // a name must not hold up the messages behind it
+      db.run('UPDATE links SET name=? WHERE wa=?', p.rename, id); db.log('info', 'שם המרחב שונה', p.rename); return;
+    }
     const c = readContent(p.raw); if (!c) return;
     const author = (p.fromMe ? settings().myName || wa.myName() || 'אני' : p.author || 'וואטסאפ') + (p.past ? ` · ${date(p.at)}` : '');
     for (const j of c.mentions || []) { const n = (wa.isMe(j) && gc.status().account?.name) || wa.nameOf([j]); if (n) c.text = c.text.replaceAll(`@${j.split('@')[0]}`, `@${n}`); }
@@ -347,10 +373,10 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       }
     }
     for (const g of m.attachedGifs || []) {
-      const buf = await gif(g.uri);
-      if (buf) items.push(await forWhatsApp(buf, 'image/gif', 'gif.gif')); else text = [text, g.uri].filter(Boolean).join('\n');
+      const f = await gif(g.uri);
+      if (f) items.push(await forWhatsApp(f.buf, f.mime, f.name)); else text = [text, unreadable(g.uri)].filter(Boolean).join('\n');
     }
-    if (!text && !items.length) return;
+    if (!text && !items.length) { db.log('error', 'הודעה מהצ\'אט לא זוהתה', `${l.name}: סוג הודעה שהגשר עוד לא מכיר`); return; }
     const mentions = [];
     if (l.is_group && text.includes('@')) text = splitTags(text, await wa.members(id).catch(() => [])).map((t) => { if (!t.id) return t.text; if (!mentions.includes(t.id)) mentions.push(t.id); return `@${t.id.split('@')[0]}`; }).join('');
     const q = db.one('SELECT * FROM map WHERE chat_name=?', m.quotedMessageMetadata?.name || '') || (m.threadReply && db.one('SELECT * FROM map WHERE thread=? ORDER BY at LIMIT 1', m.thread?.name || '')) || null;
@@ -372,12 +398,15 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     }
   }
   const p2done = new Set();
+  const unreadable = (uri) => (/googleusercontent/.test(uri) ? '[תמונה שלא הצלחתי להעביר]' : uri);
+  /** A picture chosen inside Chat. It has no file name and no download button, only an address. */
   async function gif(uri) {
     try {
       if (!/^https:\/\/([\w-]+\.)*(tenor\.com|giphy\.com|googleusercontent\.com|gstatic\.com|klipy\.com)\//.test(uri)) return null;
       const r = await fetch(uri, { signal: AbortSignal.timeout(30_000) });
-      if (!r.ok || !/^image\/gif/.test(r.headers.get('content-type') || '') || Number(r.headers.get('content-length')) > 20e6) return null;
-      return Buffer.from(await r.arrayBuffer());
+      const mime = /^image\/(gif|png|jpeg|webp)/.exec(r.headers.get('content-type') || '')?.[0];
+      if (!r.ok || !mime || Number(r.headers.get('content-length')) > 20e6) return null;
+      return { buf: Buffer.from(await r.arrayBuffer()), mime, name: `image.${mime.slice(6).replace('jpeg', 'jpg')}` };
     } catch { return null; }
   }
 
@@ -448,7 +477,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   }
 
   return {
-    fromWhatsApp, fromGroup, tick,
+    fromWhatsApp, fromGroup, fromHistory, renamed, tick,
     start() { timer = setInterval(() => tick(), 3000); },
     stop() { clearInterval(timer); return Promise.allSettled([...running.values()]); },
     async idle() { while (running.size) await Promise.allSettled([...running.values()]); },

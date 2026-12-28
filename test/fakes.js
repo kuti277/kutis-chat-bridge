@@ -58,6 +58,7 @@ export function fakeGoogle() {
       return reply(200, g.messages[i]);
     }
     if ((m = /^\/v1\/media\/(.+)$/.exec(u.pathname))) { const f = g.media.get(m[1]); return f ? reply(200, f.buf) : error(404, 'NOT_FOUND', 'x'); }
+    if (method === 'PATCH' && (m = /^\/v1\/(spaces\/\w+)$/.exec(u.pathname))) { if (u.searchParams.get('updateMask') !== 'displayName') return error(400, 'INVALID_ARGUMENT', 'mask'); const s = g.spaces.find((x) => x.name === m[1]); s.displayName = JSON.parse(init.body).displayName; return reply(200, s); }
     if ((m = /^\/v1\/(spaces\/\w+)$/.exec(u.pathname))) return g.spaces.some((s) => s.name === m[1]) ? reply(200, {}) : error(404, 'NOT_FOUND', 'x');
     return error(404, 'NOT_FOUND', u.pathname);
   };

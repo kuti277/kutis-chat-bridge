@@ -1,6 +1,6 @@
 import { rmSync } from 'node:fs';
 import QRCode from 'qrcode';
-import makeWASocket, { useSqliteAuthState, fetchLatestWaWebVersion, downloadMediaMessage, Browsers, DisconnectReason } from '@whiskeysockets/baileys';
+import makeWASocket, { useSqliteAuthState, fetchLatestWaWebVersion, downloadMediaMessage, Browsers, BufferJSON, DisconnectReason } from '@whiskeysockets/baileys';
 
 const quiet = { level: 'silent', trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child() { return quiet; } };
 export const plainJid = (j) => String(j || '').replace(/:\d+(?=@)/, '');
@@ -8,8 +8,8 @@ export const phoneOf = (...jids) => { const j = jids.find((x) => x?.endsWith('@s
 const CHAT = /@(s\.whatsapp\.net|lid|g\.us)$/;
 
 /** WhatsApp Web connection to a scanned number (not an official Meta product). */
-export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () => {}, socket = makeWASocket, askTime = 40_000 }) {
-  let sock = null, auth = null, state = 'off', qr = '', me = '', mine = [], detail = '';
+export function createWa({ db, file, onMessage, onGroup = () => {}, onRename = () => {}, onHistory = () => {}, onOpen = () => {}, socket = makeWASocket, askTime = 40_000, calm = 60_000 }) {
+  let sock = null, auth = null, state = 'off', qr = '', me = '', mine = [], detail = '', pastTimer = null;
   const groups = new Map(), asking = new Set();
   let creating = null;
   const wipe = () => { for (const s of ['', '-wal', '-shm']) rmSync(file + s, { force: true }); };
@@ -17,7 +17,7 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
   const contacts = (list) => { for (const c of list) for (const id of [c.id, c.lid, c.phoneNumber]) { person(id, c.name, true); person(id, c.notify || c.verifiedName, false); } };
 
   async function stop() {
-    const s = sock, a = auth; sock = auth = null; qr = ''; state = 'off';
+    clearTimeout(pastTimer); const s = sock, a = auth; sock = auth = null; qr = ''; state = 'off';
     if (s) { try { await s.disconnect(); } catch { /* closed */ } }
     try { a?.close(); } catch { /* closed */ }
   }
@@ -27,9 +27,10 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
     try {
       auth = await useSqliteAuthState({ dbPath: file, driver: 'node:sqlite' });
       const { version } = await fetchLatestWaWebVersion().catch(() => ({}));
+      if (!auth.state.creds?.me) db.set('wa_desktop', true); // only a desktop app is given the whole history; what a linked device said about itself stays as it was
       const s = sock = socket({
-        auth: auth.state, logger: quiet, autoConnect: false, browser: Browsers.windows('KUTIS Chat Bridge'), ...(version ? { version } : {}),
-        syncFullHistory: false, markOnlineOnConnect: false,
+        auth: auth.state, logger: quiet, autoConnect: false, browser: Browsers.windows(db.get('wa_desktop') ? 'Desktop' : 'KUTIS Chat Bridge'), ...(version ? { version } : {}),
+        syncFullHistory: !!db.get('wa_desktop'), shouldSyncHistoryMessage: () => true, markOnlineOnConnect: false,
         shouldIgnoreJid: (jid) => /@(broadcast|newsletter)$/.test(jid || ''),
         cachedGroupMetadata: async (jid) => groups.get(jid),
       });
@@ -42,7 +43,7 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
           if (!db.get('wa_since')) db.set('wa_since', Date.now());
           db.set('wa_linked', true); db.log('info', 'וואטסאפ', 'מחובר');
           await loadGroups().then(compareGroups).catch((e) => db.log('error', 'טעינת קבוצות', e.message));
-          onOpen();
+          onOpen(); keepPast();
         }
         if (u.connection === 'close') {
           const code = u.lastDisconnect?.error?.output?.statusCode;
@@ -54,9 +55,9 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
         }
       }));
       s.ev.on('contacts.upsert', live(contacts)); s.ev.on('contacts.update', live(contacts));
-      s.ev.on('messaging-history.set', live((h) => { contacts(h.contacts || []); for (const f of [...asking]) f(h); }));
+      s.ev.on('messaging-history.set', live((h) => { contacts(h.contacts || []); for (const f of [...asking]) f(h); keepPast(h); }));
       const forget = (id) => groups.delete(id);
-      s.ev.on('groups.update', live((l) => l.forEach((g) => forget(g.id))));
+      s.ev.on('groups.update', live((l) => l.forEach((g) => { forget(g.id); if (g.subject) named(g.id, g.subject, true); })));
       s.ev.on('groups.upsert', live(async (l) => { for (const g of l) await joined(g.id); }));
       s.ev.on('group-participants.update', live(async (g) => { forget(g.id); if (g.action === 'add') await joined(g.id); }));
       s.ev.on('messages.upsert', live(async ({ messages }) => { for (const m of messages) await incoming(m); }));
@@ -70,8 +71,29 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
   async function group(jid) { if (!groups.has(jid)) groups.set(jid, await sock.groupMetadata(jid)); return groups.get(jid); }
   async function loadGroups() { if (state !== 'open') throw new Error('קודם צריך לחבר את הוואטסאפ'); for (const g of Object.values(await sock.groupFetchAllParticipating())) groups.set(g.id, g); }
   const announce = (g) => { if (!g.isCommunity) onGroup({ id: g.id, name: g.subject || 'קבוצה' }); }; // a community itself holds no messages, only its groups do
+  /** A group that got another name, now or while the bridge was off. */
+  function named(id, name, changed = false) { const all = db.get('wa_names', {}), old = all[id]; if (old === name) return; all[id] = name; db.set('wa_names', all); if (changed || old) onRename({ id, name }); }
+  /** Right after linking the phone sends its chats in parts, newest part first. They are kept until it is quiet, and then handed over chat by chat in order. */
+  function keepPast(h) {
+    if (h && ![0, 2, 3].includes(h.syncType)) return;
+    if (h) db.tx(() => { for (const m of h.messages || []) if (m.message && m.key?.id && CHAT.test(m.key.remoteJid) && !m.key.remoteJid.startsWith('0@')) db.run('INSERT OR IGNORE INTO past VALUES(?,?,?,?)', m.key.remoteJid, m.key.id, Number(m.messageTimestamp || 0), JSON.stringify(m, BufferJSON.replacer)); });
+    clearTimeout(pastTimer); if (db.one('SELECT 1 FROM past')) { pastTimer = setTimeout(() => { givePast().catch((e) => db.log('error', 'ייבוא מוואטסאפ', e.message)); }, calm); pastTimer.unref?.(); }
+  }
+  async function givePast() {
+    const s = sock; if (state !== 'open') return; if (!groups.size) await loadGroups().catch(() => {});
+    for (const { jid } of db.all('SELECT jid, MAX(at) last FROM past GROUP BY jid ORDER BY last DESC')) {
+      const isGroup = jid.endsWith('@g.us'), rows = db.all('SELECT id, raw FROM past WHERE jid=? ORDER BY at, rowid DESC', jid); if (s !== sock) return;
+      if (!isGroup || (groups.has(jid) && !groups.get(jid).isCommunity)) { // a group I left cannot be written to
+        const phone = jid.endsWith('@lid') ? plainJid(await s.signalRepository?.lidMapping?.getPNForLID(jid).catch(() => null)) : '', list = [];
+        for (const r of rows) { const m = JSON.parse(r.raw, BufferJSON.reviver); if (phone) m.key.remoteJidAlt ||= phone; list.push(await withReactions(m)); }
+        const last = list.findLast((m) => !m.fromMe) || list.at(-1); onHistory({ ids: last.ids, isGroup, chatName: last.chatName, list });
+      }
+      db.tx(() => { for (const r of rows) db.run('DELETE FROM past WHERE jid=? AND id=?', jid, r.id); });
+    }
+  }
+  const withReactions = async (m) => ({ ...await describe(m), reactions: (m.reactions || []).filter((r) => r.text).map((r) => ({ text: r.text, name: r.key?.fromMe ? '' : nameOf([r.key?.participantAlt, r.key?.participant || r.key?.remoteJid]) })) });
   /** Groups I was added to while the bridge was off. The first list after linking is only the starting point. */
-  function compareGroups() { const known = db.get('wa_groups'), all = [...groups.values()]; db.set('wa_groups', all.map((g) => g.id)); if (known) for (const g of all) if (!known.includes(g.id)) announce(g); }
+  function compareGroups() { const known = db.get('wa_groups'), all = [...groups.values()]; db.set('wa_groups', all.map((g) => g.id)); for (const g of all) if (g.subject) named(g.id, g.subject); if (known) for (const g of all) if (!known.includes(g.id)) announce(g); }
   /** I was added to a group, or someone else was: only a group that was not known before counts. */
   async function joined(jid) {
     await creating; // a group the bridge opens itself is not news
@@ -131,7 +153,7 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
     if (!answered) throw new Error('הטלפון לא מסר את ההודעות הקודמות');
     const out = [];
     for (const m of [...got.values()].sort((a, b) => Number(a.messageTimestamp) - Number(b.messageTimestamp)).slice(-count)) {
-      out.push({ ...await describe(m), reactions: (m.reactions || []).filter((r) => r.text).map((r) => ({ text: r.text, name: r.key?.fromMe ? '' : nameOf([r.key?.participantAlt, r.key?.participant || r.key?.remoteJid]) })) });
+      out.push(await withReactions(m));
     }
     return out;
   }
@@ -165,7 +187,7 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
     /** Is this number already in the group? */
     async inGroup(jid, phone) { return ((await group(jid)).participants || []).some((p) => phoneOf(...[p.id, p.lid, p.phoneNumber].filter(Boolean)) === phone); },
     async lookup(phone) { const [r] = await sock.onWhatsApp(phone); return r?.exists ? plainJid(r.jid) : null; },
-    async logout() { const s = sock; if (s && state === 'open') await s.logout().catch(() => {}); await stop(); wipe(); db.set('wa_linked', false); db.del('wa_since'); db.del('wa_groups'); detail = ''; me = ''; },
+    async logout() { const s = sock; if (s && state === 'open') await s.logout().catch(() => {}); await stop(); wipe(); db.set('wa_linked', false); for (const k of ['wa_since', 'wa_groups', 'wa_names', 'wa_desktop']) db.del(k); db.run('DELETE FROM past'); detail = ''; me = ''; },
     async send(jid, content, { id, quoted }) { if (state !== 'open') throw new Error('הוואטסאפ לא מחובר'); return sock.sendMessage(jid, content, { messageId: id, ...(quoted ? { quoted } : {}) }); },
     download: (raw) => downloadMediaMessage(raw, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage, logger: quiet }),
   };

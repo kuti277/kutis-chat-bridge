@@ -34,3 +34,15 @@ test('a new group opens a space without a message, waits while google is offline
   assert.equal(G.spaces.length, 1); assert.equal(G.messages.length, 1);
   settings.groups = false; assert.equal(b.fromGroup({ id: '4@g.us', name: 'כבוי' }), false);
 });
+
+test('a group that gets another name in whatsapp renames its space, also after being offline', async () => {
+  const db = openDb(':memory:'), G = fakeGoogle(), settings = { active: true, groups: true, privateChats: true, namesInPrivate: true, myName: '', members: [] }, list = [g(1), g(2)]; let ev, b;
+  db.set('g_client', { id: 'c', secret: 's' }); db.set('g_token', 'r'); db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'א' });
+  const socket = () => { ev = new EventEmitter(); return { ev, user: { id: '972500000000:3@s.whatsapp.net', lid: '5:3@lid' }, connect: async () => {}, disconnect: async () => {}, groupFetchAllParticipating: async () => Object.fromEntries(list.map((x) => [x.id, x])), groupMetadata: async (id) => list.find((x) => x.id === id) }; };
+  const wa = createWa({ db, file: join(mkdtempSync(join(tmpdir(), 'kcb-n-')), 's.db'), socket, onMessage() {}, onRename: (x) => b.renamed(x) }); b = createBridge({ db, wa, gc: createGoogle({ db, fetch: G.fetch, gap: 0 }), settings: () => settings, pause: 0 });
+  const start = async () => { await wa.connect(); ev.emit('connection.update', { connection: 'open' }); await nap(); await b.idle(); };
+  await b.open('1@g.us', 'קבוצה 1', true); await start(); assert.equal(G.spaces[0].displayName, 'קבוצה 1');
+  ev.emit('groups.update', [{ id: '1@g.us', subject: 'שם חדש' }]); await nap(); await b.idle(); assert.equal(G.spaces[0].displayName, 'שם חדש'); assert.equal(db.one('SELECT name FROM links').name, 'שם חדש');
+  await wa.stop(); list[0] = g(1, { subject: 'שם שלישי' }); await start(); assert.equal(G.spaces[0].displayName, 'שם שלישי');
+  ev.emit('groups.update', [{ id: '2@g.us', subject: 'לא מחוברת' }, { id: '1@g.us', announce: true }]); await nap(); await b.idle(); assert.equal(G.spaces.length, 1); await wa.stop();
+});

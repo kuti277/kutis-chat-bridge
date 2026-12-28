@@ -50,6 +50,8 @@ export function messages(wanted, index) {
     const out = cards.map((el) => { for (let p = el; p && p !== m; p = p.parentElement) { const l = links.filter((x) => p.contains(x)); if (l.length > 1 || cards.some((c) => c !== el && p.contains(c))) break; if (l.length) return { name: nameOf(el), type: '', el: links.splice(links.indexOf(l[0]), 1)[0], link: true }; } return { name: nameOf(el), type: '', el }; });
     return [...out, ...links.map((el, i) => ({ name: '', type: types[i] || 'video/mp4', el, link: true }))];
   };
+  // a picture chosen from Chat's own GIF window: a button without a file name; a link's preview looks similar but holds the link
+  const picked = (m) => (m.querySelector('[data-chip-index] a[href]') ? [] : [...m.querySelectorAll('[data-chip-index] [role=button][aria-label] img[src]')].filter((e) => !e.alt && !e.closest('[role=button]').title && /^https:\/\/[\w-]+\.googleusercontent\.com\/proxy/.test(e.src)).map((e) => e.src));
   const all = [...document.querySelectorAll('[data-id][data-user-id]')].filter((m) => !m.closest('[data-is-detailed-thread-view=true]'));
   if (wanted) {
     const a = all.filter((m) => m.dataset.id === wanted).flatMap(attachments)[index]; if (!a) return null;
@@ -59,7 +61,7 @@ export function messages(wanted, index) {
   return all.map((m) => {
     const who = m.querySelector('[data-member-id]'), at = Number(m.querySelector('[data-absolute-timestamp]')?.dataset.absoluteTimestamp), body = m.querySelector('[jsname=bgckF]'), mail = who?.dataset.hovercardId || '';
     return { id: m.dataset.id, user: m.dataset.userId, human: (who?.dataset.memberId || '').startsWith('user/human'), name: who?.dataset.name || '', email: mail.includes('@') ? mail : '', at, text: body ? text(body).replace(/\n+$/, '') : '',
-      files: attachments(m).map(({ name, type }) => ({ name, type })), gifs: [...m.querySelectorAll('img[src]')].map((e) => e.src).filter((u) => /^https:\/\/([\w-]+\.)*(tenor|giphy|klipy)\.com\//.test(u)) };
+      files: attachments(m).map(({ name, type }) => ({ name, type })), gifs: [...m.querySelectorAll('img[src]')].map((e) => e.src).filter((u) => /^https:\/\/([\w-]+\.)*(tenor|giphy|klipy)\.com\//.test(u)).concat(picked(m)) };
   }).filter((m) => m.at);
 }
 /** The person with this address in the menu that opens after typing @. */

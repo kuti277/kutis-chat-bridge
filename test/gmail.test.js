@@ -17,6 +17,8 @@ ${msg('m2', `<div role="button" aria-label="תמונה, a.png."><img alt="a.png"
 ${msg('m3', `<div data-media-type="video" data-media-url="https://chat.google.com/v?content_type=video%2Fwebm"></div><a href="${DL}1">x</a><a href="${DL}1">y</a>`)}
 ${msg('m4', `<div><div role="button" aria-label="אודיו, s.mp3." title="s.mp3"></div><a href="${DL}2">x</a></div><div role="button" aria-label="Text, b.txt." title="b.txt"></div>`)}
 ${msg('m5', body('בוט'), { kind: 'bot', user: 9 })}
+${msg('m7', '<div data-chip-index="0"><div role="button" aria-label="תמונה, ."><img src="https://lh4.googleusercontent.com/proxy/abc"></div></div>')}
+${msg('m8', '<div data-chip-index="0"><a href="https://a.co">a</a><div role="button" aria-label="תמונה, ."><img src="https://lh4.googleusercontent.com/proxy/def"></div></div>')}
 <div data-is-detailed-thread-view="true">${msg('m6', body('בשרשור'))}</div><div role="textbox" contenteditable="true">טיוטה ישנה</div>`;
 
 test('the chat page is read correctly', { skip: !findBrowser() && 'no browser' }, async () => {
@@ -24,7 +26,7 @@ test('the chat page is read correctly', { skip: !findBrowser() && 'no browser' }
   try {
     await b.start(); const t = await b.tab(); const { frameTree } = await t.cmd('Page.getFrameTree'); await t.cmd('Page.setDocumentContent', { frameId: frameTree.frame.id, html });
     const l = await t.run(page.messages);
-    assert.deepEqual(l.map((m) => m.id), ['m1', 'm2', 'm3', 'm4', 'm5']);
+    assert.deepEqual(l.map((m) => m.id), ['m1', 'm2', 'm3', 'm4', 'm5', 'm7', 'm8']); assert.deepEqual(l.map((m) => m.gifs.length), [0, 0, 0, 0, 0, 1, 0]);
     assert.equal(l[0].text, '*דנה*\nשלום 😀 קישור (https://a.co/x) https://b.co'); assert.equal(l[0].email, 'dana@x.co');
     assert.deepEqual(l.slice(1, 4).map((m) => m.files), [[{ name: 'a.png', type: '' }], [{ name: '', type: 'video/webm' }], [{ name: 's.mp3', type: '' }, { name: 'b.txt', type: '' }]]);
     assert.equal(l[4].human, false); assert.deepEqual(await t.run(page.rows), { AAA: 5 }); assert.deepEqual(await t.run(page.names), { AAA: '050-111 2222' });
