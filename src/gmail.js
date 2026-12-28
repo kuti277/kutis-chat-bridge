@@ -134,14 +134,16 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
       const id = s.path.split('/').at(-1); here = id;
       return { name: `spaces/${id}`, spaceUri: `https://chat.google.com/app/chat/${id}`, createTime: at };
     }),
+    /** The settings page of a space opens only from the menu of the space. */
     rename: (space, name) => guarded(async () => {
-      await ensure(); const id = space.split('/')[1], path = `/app/management/${id}`, box = 'input[jsname=YPqjbf][maxlength="128"]';
-      const load = async () => { if (!await go(`https://chat.google.com${path}`, (x) => x.path === path) || !await until(() => tab.run(page.place, box), 12_000)) throw temporary('דף ההגדרות של המרחב לא נטען'); };
-      const value = () => tab.run((s) => [...document.querySelectorAll(s)].find((e) => e.getBoundingClientRect().height > 0)?.value ?? null, box);
-      await load(); await until(value, 5000); await wait(400); if (await value() === name) return;
+      const box = 'input[jsname=YPqjbf][maxlength="128"]', value = () => tab.run((s) => [...document.querySelectorAll(s)].find((e) => e.getBoundingClientRect().height > 0)?.value ?? null, box);
+      const need = async (fn, what) => { const p = await until(fn, 12_000); if (!p) throw temporary(`גוגל צ'אט: לא נמצא ${what}`); return p; };
+      await open(space, true); if (await tab.run(page.title) === name) return;
+      await click(await need(() => tab.run(page.titlePlace), 'שם המרחב')); await need(() => tab.run(page.place, '[role=menuitem][jsname=g9lo7]'), 'תפריט המרחב'); await wait(500);
+      await click(await tab.run(page.place, '[role=menuitem][jsname=g9lo7]')); await need(value, 'שדה השם'); await wait(500);
       await tab.run((s) => { const e = [...document.querySelectorAll(s)].find((x) => x.getBoundingClientRect().height > 0); e.focus(); e.select(); }, box); await tab.cmd('Input.insertText', { text: name }); await wait(500);
-      const b = await until(() => tab.run(page.place, 'button[jsname=x8hlje]'), 5000); if (!b) throw temporary('כפתור השמירה לא נמצא'); await click(b); await wait(2500);
-      await load(); if (!await until(async () => await value() === name, 6000)) throw temporary('השם החדש לא נשמר'); here = '';
+      await click(await need(() => tab.run(page.place, 'button[jsname=x8hlje]'), 'כפתור השמירה')); await wait(2500);
+      await open(space, true); if (!await until(async () => await tab.run(page.title) === name, 8000)) throw temporary('השם החדש לא נשמר'); here = '';
     }),
     async addMember() { throw new ChatError('בחיבור דרך הדפדפן מוסיפים אנשים בתוך גוגל צ\'אט', { permanent: true }); },
     async addApp() { throw new ChatError('לא זמין בחיבור הזה', { permanent: true }); },

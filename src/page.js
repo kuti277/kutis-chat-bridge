@@ -100,3 +100,7 @@ export function composer() {
   const area = document.querySelector('button[jsname=ua35De]')?.closest('[jsname=ZeIRi],form') || document;
   return { files: [...document.querySelectorAll('button[jsname=ua35De]')].filter((x) => !x.closest('[data-topic-id]')).length, busy: [...area.querySelectorAll('[role=progressbar]')].some((e) => e.getBoundingClientRect().height > 0), send: !!send && !send.disabled };
 }
+
+/** The name above the messages of the open space; pressing it opens the menu of the space. */
+export function title() { return [...document.querySelectorAll('[jsname=dfY7oc] bdi')].find((x) => !x.closest('[role=listitem]') && x.getBoundingClientRect().height > 0 && x.getBoundingClientRect().y < 150)?.textContent.trim() || ''; }
+export function titlePlace() { const e = [...document.querySelectorAll('[jsname=dfY7oc] bdi')].find((x) => !x.closest('[role=listitem]') && x.getBoundingClientRect().height > 0 && x.getBoundingClientRect().y < 150); if (!e) return null; e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }
