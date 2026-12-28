@@ -9,7 +9,8 @@ const sha = (t) => createHash('sha1').update(t).digest('hex');
 const uuid = (t) => { const h = sha(t); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`; };
 const waId = (t) => `3EB0${sha(t).slice(0, 18).toUpperCase()}`;
 const chatId = (wa, id, n) => `${OWN_ID}${sha(`${wa}|${id}`).slice(0, 32)}-${n}`;
-const HISTORY = 100, date = (ms) => new Date(ms).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+const HISTORY = 5000, // whatever the phone still has
+   date = (ms) => new Date(ms).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 const DAY = 86_400_000, GIVE_UP = 3 * DAY, MIN = 60_000;
 
 /**
@@ -55,6 +56,26 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     if (added) toPhone(l, m, c);
     if (added && !change) askHistory(l, { jid: m.raw.key.remoteJid, id: m.id, fromMe: m.fromMe, at: m.at });
     return !!added;
+  }
+
+  /** One message of the chat's former space, with its files, its writer and its date. */
+  async function copyMessage(l, m, tries) {
+    let text = fromChatText(m).replace(/[\u2061-\u2064]/g, ''); const files = [], when_ = date(Date.parse(m.createTime)), bridge = m.clientAssignedMessageId?.startsWith(OWN_ID) || m.sender?.type === 'BOT' || !!db.one("SELECT 1 FROM map WHERE chat_name=? AND author<>'[]'", m.name);
+    const [head, ...rest] = text.split('\n');
+    if (!bridge || !/^\*.+\*$/.test(head)) text = `${bold(m.sender?.displayName || gc.status().account?.name)}\n${text}`.trim().replace(/\*\n|\*$/, (x) => ` · ${when_}${x}`);
+    else if (!/ · \d+\.\d+\.\d{4}/.test(head)) text = [`${head.slice(0, -1)} · ${when_}*`, ...rest].join('\n');
+    for (const a of m.attachment || []) {
+      try {
+        if (!a.attachmentDataRef) throw Object.assign(new Error('קובץ מדרייב'), { permanent: true });
+        const type = a.contentType || 'application/octet-stream', buf = await gc.download(a.attachmentDataRef.resourceName, MAX_CHAT); files.push(await gc.upload(l.space, { buf, mime: type, name: a.contentName || `file.${{ 'video/mp4': 'mp4', 'video/webm': 'webm', 'image/jpeg': 'jpg', 'image/png': 'png', 'audio/mpeg': 'mp3' }[type] || 'bin'}` }, !!l.as_bot));
+      } catch (e) { if (!e.permanent && tries < 4) throw e; text += `\n[הקובץ ${a.contentName || ''} לא הועתק]`; db.log('error', 'העתקה למרחב החדש', e.message); }
+    }
+    for (const g of m.attachedGifs || []) text += `\n${g.uri}`;
+    const parts = [...split(text).map((t, i) => ({ text: t, attachment: i ? undefined : files[0] })), ...files.slice(1).map((attachment) => ({ text: head, attachment }))];
+    for (const [i, part] of parts.entries()) await withLock(l.space, async () => {
+      const r = await gc.post(l.space, { id: chatId(`copy|${l.space}`, m.name, i), ...part, asBot: !!l.as_bot });
+      if (i || !db.run('UPDATE map SET chat_name=?, thread=? WHERE chat_name=?', r.name, r.thread?.name || '', m.name).changes) db.run("INSERT OR REPLACE INTO map VALUES(?,?,'',1,'[]',?,?,?,?)", r.name, l.wa, snippet(text), r.thread?.name || '', l.as_bot ? 1 : 0, now());
+    });
   }
 
   /* ---------- the owner's regular phone: a WhatsApp group for each chat ---------- */
@@ -153,6 +174,17 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       return;
     }
     if (p.note) { await note(l.space, id, p.note, !!l.as_bot); return; }
+    if (p.copyFrom) {
+      const own = (m) => db.one('SELECT wa_id FROM map WHERE chat_name=?', m.name), list = (await gc.list(p.copyFrom, new Date(0).toISOString())).filter((m) => !m.deleteTime && !(own(m)?.wa_id === '' && /^(⏪|⏩|✅|⚠️) /.test(fromChatText(m))));
+      db.log('info', 'העתקה למרחב החדש', `${l.name}: ${list.length}`); if (!list.length) return;
+      db.tx(() => {
+        enqueue('hist', id, `copy1|${l.space}`, { note: `⏪ ${list.length === 1 ? 'הודעה אחת' : `${list.length} הודעות`} מהמרחב הקודם` });
+        for (const m of list) enqueue('hist', id, `copy|${l.space}|${m.name}`, { copy: m });
+        enqueue('hist', id, `copy2|${l.space}`, { note: '⏩ סוף ההודעות מהמרחב הקודם' });
+      });
+      return;
+    }
+    if (p.copy) { await copyMessage(l, p.copy, p.tries); return; }
     await toChat(id, p);
   }
 
@@ -422,13 +454,13 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     async idle() { while (running.size) await Promise.allSettled([...running.values()]); },
     problem: () => problem,
     async open(id, name, isGroup) { let l = ensure(id, name, isGroup); if (!l.on_) this.toggle(id, true); if (!l.space) l = await openSpace(link(id)); return l; },
-    /** A new space for a chat that has one, for example to let people from outside in. The old one stays in Chat as it is. */
+    /** A new space for a chat that has one, for example to let people from outside in. What was written moves along; the old space stays in Chat. */
     async reopen(id) {
-      const l = link(id); if (!l) throw new Error('השיחה לא נמצאה');
-      const last = db.one("SELECT wa_id, from_me, at FROM map WHERE wa=? AND wa_id<>'' ORDER BY at DESC LIMIT 1", id);
-      db.run('UPDATE links SET gen=gen+1 WHERE wa=?', id); const n = await openSpace(link(id));
-      db.tx(() => { db.run("DELETE FROM jobs WHERE wa=? AND done=1 AND dir IN ('wa2gc','hist')", id); db.run('DELETE FROM map WHERE wa=?', id); db.run('UPDATE links SET hist=0 WHERE wa=?', id); });
-      if (last) askHistory(link(id), { jid: id, id: last.wa_id, fromMe: !!last.from_me, at: last.at }); return n;
+      const l = link(id); if (!l) throw new Error('השיחה לא נמצאה'); if (!l.space) return openSpace(l);
+      await pollSpace(l); // what was just written there still goes to WhatsApp
+      db.run('UPDATE links SET gen=gen+1 WHERE wa=?', id); const n = await openSpace(link(id)), rooms = db.get('rooms', null);
+      if (rooms) { rooms.list[l.space] = { n: l.name, old: 1 }; db.set('rooms', rooms); }
+      enqueue('hist', id, `copyall|${n.space}`, { copyFrom: l.space }); run('hist', id); return n;
     },
     /** Switching on starts from now: what was written while it was off stays where it was. */
     toggle(id, on) { db.run('UPDATE links SET on_=?, cursor=CASE WHEN ? THEN ? ELSE cursor END WHERE wa=?', on ? 1 : 0, on ? 1 : 0, new Date(now()).toISOString(), id); if (!on) db.run('UPDATE jobs SET done=1, payload=NULL WHERE wa=? AND done=0', id); },

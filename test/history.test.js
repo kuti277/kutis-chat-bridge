@@ -26,7 +26,7 @@ test('a chat that opens brings its earlier messages, in order, dated, once, afte
   const r = rig(); r.wa.past = past(r);
   await r.b.fromWhatsApp(r.msg('N1', { conversation: 'חדשה' })); await r.settle();
   assert.deepEqual(r.texts(), ['*יוסי*\nחדשה', '⏪ 2 הודעות קודמות מוואטסאפ, מהישנה לחדשה', '*יוסי · 12.3.2026, 14:05*\nישנה\n_תגובות: 👍 דנה, 🙏 אני_', '*קותיס · 12.3.2026, 14:06*\nשלי', '⏩ סוף ההודעות הקודמות']);
-  assert.equal(r.wa.asked[0].anchor.id, 'N1'); assert.equal(r.wa.asked[0].count, 100);
+  assert.equal(r.wa.asked[0].anchor.id, 'N1'); assert.equal(r.wa.asked[0].count, 5000);
   await r.b.fromWhatsApp(r.msg('N2', { conversation: 'עוד' })); r.restart(); await r.settle(); assert.equal(r.wa.asked.length, 1); assert.equal(r.g.messages.length, 6); assert.equal(r.wa.sent.length, 0);
 });
 test('new messages do not wait for history, and a phone that is off is asked again later', async () => {

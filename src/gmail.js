@@ -174,7 +174,7 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
     list: (space, after) => guarded(async () => {
       const id = space.split('/')[1], from = Date.parse(after); await open(space); await wait(200);
       const at = (await tab.run(page.rows))[id], all = new Map(); let top = '';
-      for (let i = 0; i < 15; i++) {
+      for (let i = 0; i < 300; i++) { // ends by itself at the start of the space
         const got = await list(); for (const m of got) all.set(m.id, m);
         if (!got.length || got[0].at <= from || got[0].id === top) break;
         top = await tab.run(page.scrollUp); await wait(900);
@@ -195,7 +195,7 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
     download: (resource, max) => guarded(async () => {
       const [s, space, id, i] = resource.split('/'); await open(`${s}/${space}`); begun = null;
       let p = await tab.run(page.messages, id, Number(i));
-      for (let n = 0; !p && n < 10; n++) { await tab.run(page.scrollUp); await wait(900); p = await tab.run(page.messages, id, Number(i)); }
+      for (let n = 0, last = ''; !p && n < 300; n++) { const first = await tab.run(page.scrollUp); if (first === last) break; last = first; await wait(900); p = await tab.run(page.messages, id, Number(i)); }
       if (!p) throw new ChatError('הקובץ כבר לא נמצא בצ\'אט', { permanent: true });
       if (!p.clicked) { await wait(300); p = await tab.run(page.messages, id, Number(i)); await click(p); const b = await until(() => tab.run(page.downloadButton), 15_000, 250); if (!b) throw temporary('כפתור ההורדה לא נמצא'); await wait(500); await click(await tab.run(page.downloadButton) || b); }
       here = ''; // the preview covers the chat: start from a clean page next time

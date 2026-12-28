@@ -94,7 +94,7 @@ async function chats() {
     box.replaceChildren(...(shown.length ? shown.map((c) => el('div', { className: 'item' },
       el('div', {}, el('b', {}, c.name), el('span', { className: 'hint' }, [c.is_group ? 'קבוצה' : 'שיחה פרטית', when(c.last_at), c.waiting && `${c.waiting} ממתינות`].filter(Boolean).join(' · '))),
       c.uri && el('a', { className: 'btn small', href: c.uri, target: '_blank', rel: 'noopener' }, "פתיחה בצ'אט"),
-      c.uri && btn('מרחב חדש', async () => { if (confirm(`לפתוח מרחב חדש לשיחה "${c.name}"?\nהמרחב הנוכחי יישאר בצ'אט, אבל לא יהיה מחובר יותר.`)) await opened({ reopen: c.wa }); }, 'small'),
+      c.uri && btn('מרחב חדש', async () => { if (confirm(`לפתוח מרחב חדש לשיחה "${c.name}"?\nההודעות יועתקו אליו. המרחב הנוכחי יישאר בצ'אט, אבל לא יהיה מחובר יותר.`)) await opened({ reopen: c.wa }); }, 'small'),
       flip(!!c.on_, `סנכרון ${c.name}`, (on) => api('chats/toggle', { wa: c.wa, on })))) : [el('p', { className: 'empty' }, list.length ? 'אין שיחה בשם הזה' : 'עוד אין שיחות. הן מופיעות כאן כשמגיעה הודעה חדשה.')]));
   };
   fill();
@@ -116,7 +116,7 @@ function settings() {
   const my = el('input', { value: s.myName, id: 'my' }), mem = el('textarea', { value: s.members.join('\n'), rows: 3, dir: 'ltr', id: 'mem' }), robot = el('input', { type: 'file', accept: '.json,application/json', 'aria-label': 'מפתח האפליקציה' });
   const rel = el('input', { value: s.relayPhone ? `0${s.relayPhone}`.replace(/^0972/, '0').replace(/^0(?=[1-9]\d{9,}$)/, '+') : '', id: 'mine', type: 'tel', dir: 'ltr', placeholder: '050-0000000' });
   return [el('h1', {}, 'הגדרות'),
-    el('section', { className: 'card' }, line('groups', 'קבוצות', 'להעביר הודעות מקבוצות'), line('privateChats', 'שיחות פרטיות', 'להעביר גם שיחות של אדם מול אדם'), line('namesInPrivate', 'שם הכותב גם בשיחה פרטית', 'כבוי: אנשים שכותבים איתך בפרטי יקבלו את ההודעה בלי השם שלך מעליה'), line('history', 'הודעות קודמות', "כששיחה נפתחת בצ'אט, להביא אליה עד 100 הודעות אחרונות מוואטסאפ, עם התאריך")),
+    el('section', { className: 'card' }, line('groups', 'קבוצות', 'להעביר הודעות מקבוצות'), line('privateChats', 'שיחות פרטיות', 'להעביר גם שיחות של אדם מול אדם'), line('namesInPrivate', 'שם הכותב גם בשיחה פרטית', 'כבוי: אנשים שכותבים איתך בפרטי יקבלו את ההודעה בלי השם שלך מעליה'), line('history', 'הודעות קודמות', "כששיחה נפתחת בצ'אט, להביא אליה את ההודעות הקודמות מוואטסאפ, עם התאריך")),
     el('section', { className: 'card' },
       el('label', { className: 'field', htmlFor: 'my' }, el('b', {}, 'השם שלי'), el('span', { className: 'hint' }, 'מופיע מעל הודעות שכתבת. ריק: השם מוואטסאפ או מגוגל.'), my),
       mine ? el('p', { className: 'hint' }, "כדי להוסיף אנשים למרחב, פותחים אותו בגוגל צ'אט ומוסיפים אותם שם. הם יראו את השיחה ויוכלו לענות בשם המספר שלך.") : el('label', { className: 'field', htmlFor: 'mem' }, el('b', {}, 'מי עוד יהיה בכל מרחב'), el('span', { className: 'hint' }, 'כתובת בכל שורה, גם ‎@gmail.com. הם יראו את כל השיחות ויוכלו לענות בשם המספר שלך. חל על מרחבים שייפתחו מעכשיו.'), mem),

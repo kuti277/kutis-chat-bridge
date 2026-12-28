@@ -42,6 +42,7 @@ export function fakeGoogle() {
         if (Buffer.byteLength(b.text) > 4096) return error(400, 'INVALID_ARGUMENT', 'too long');
         if (g.messages.some((x) => x.clientAssignedMessageId === id)) return error(409, 'ALREADY_EXISTS', 'dup');
         for (const a of b.attachment || []) if (g.media.get(a.attachmentDataRef.attachmentUploadToken)?.space !== m[1]) return error(400, 'INVALID_ARGUMENT', 'bad attachment');
+        for (const a of b.attachment || []) { const t = a.attachmentDataRef.attachmentUploadToken, f = g.media.get(t); Object.assign(a, { contentName: f.filename, contentType: f.mime }); a.attachmentDataRef.resourceName = t; }
         const r = g.say(m[1], { ...b, sender: { name: bot ? 'users/app' : 'users/1', type: bot ? 'BOT' : 'HUMAN' }, clientAssignedMessageId: id });
         if (g.dropReply) { g.dropReply = false; throw new TypeError('fetch failed'); }
         return reply(200, r);

@@ -119,7 +119,7 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
   async function history(jids, anchor, count) {
     if (state !== 'open') throw new Error('הוואטסאפ לא מחובר');
     const got = new Map(); let from = anchor, answered = false, chat = '';
-    for (let i = 0; i < 8 && got.size < count; i++) {
+    for (let i = 0; i < count / 50 + 8 && got.size < count; i++) {
       let list = null; // the phone keeps a chat under one of its ids and answers "nothing" about the others
       for (const j of chat ? [chat] : [...new Set(jids)]) { const r = await ask(j, from); if (r) list = r; if (r?.length) { chat = j; break; } }
       if (!list) break; answered = true;
