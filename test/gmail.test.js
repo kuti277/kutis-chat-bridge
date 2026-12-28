@@ -29,6 +29,7 @@ test('the chat page is read correctly', { skip: !findBrowser() && 'no browser' }
     assert.deepEqual(l.slice(1, 4).map((m) => m.files), [[{ name: 'a.png', type: '' }], [{ name: '', type: 'video/webm' }], [{ name: 's.mp3', type: '' }, { name: 'b.txt', type: '' }]]);
     assert.equal(l[4].human, false); assert.deepEqual(await t.run(page.rows), { AAA: 5 }); assert.deepEqual(await t.run(page.names), { AAA: '050-111 2222' });
     assert.ok((await t.run(page.messages, 'm2', 0)).x > 0); assert.equal(await t.run(page.messages, 'm2', 4), null);
+    assert.equal(await t.run(page.allowOutside), false); await t.run(() => { document.body.insertAdjacentHTML('beforeend', '<div role="dialog"><input type="checkbox"></div>'); }); assert.equal(await t.run(page.allowOutside, true), false); assert.equal(await t.run(page.allowOutside), true); assert.equal(await t.run(page.allowOutside, true), true); assert.equal(await t.run(page.allowOutside), true); assert.equal(await t.run(page.allowOutside, true), true);
     assert.equal(await t.run(page.clearBox), true); assert.equal(await t.run(() => document.querySelector('[role=textbox]').innerText.trim()), '');
   } finally { await b.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });

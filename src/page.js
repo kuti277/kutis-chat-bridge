@@ -80,6 +80,12 @@ export function downloadButton() {
 }
 export function scrollUp() { const m = document.querySelector('[data-id][data-user-id]'); if (m) m.scrollIntoView({ block: 'end' }); return m?.dataset.id || ''; }
 
+/** Ticks the one checkbox of the new-space window: people from outside the organisation may be added. With `check`, only tells whether it is ticked. */
+export function allowOutside(check) {
+  const all = [...document.querySelectorAll('[role=dialog] input[type=checkbox]')]; if (all.length !== 1 || all[0].disabled) return false;
+  if (!check && !all[0].checked) all[0].click(); return check ? all[0].checked : true;
+}
+
 /** Empties the main box, whatever an earlier attempt left in it, and puts the cursor there. */
 export function clearBox() {
   for (const e of document.querySelectorAll('button[jsname=ua35De]')) if (!e.closest('[data-topic-id]')) e.click();

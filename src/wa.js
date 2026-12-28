@@ -11,6 +11,7 @@ const CHAT = /@(s\.whatsapp\.net|lid|g\.us)$/;
 export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () => {}, socket = makeWASocket, askTime = 40_000 }) {
   let sock = null, auth = null, state = 'off', qr = '', me = '', mine = [], detail = '';
   const groups = new Map(), asking = new Set();
+  let creating = null;
   const wipe = () => { for (const s of ['', '-wal', '-shm']) rmSync(file + s, { force: true }); };
   const person = (id, name, saved) => { if (id && name) db.run('INSERT INTO people VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, saved=excluded.saved WHERE excluded.saved>=saved', plainJid(id), name, saved ? 1 : 0); };
   const contacts = (list) => { for (const c of list) for (const id of [c.id, c.lid, c.phoneNumber]) { person(id, c.name, true); person(id, c.notify || c.verifiedName, false); } };
@@ -73,6 +74,7 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
   function compareGroups() { const known = db.get('wa_groups'), all = [...groups.values()]; db.set('wa_groups', all.map((g) => g.id)); if (known) for (const g of all) if (!known.includes(g.id)) announce(g); }
   /** I was added to a group, or someone else was: only a group that was not known before counts. */
   async function joined(jid) {
+    await creating; // a group the bridge opens itself is not news
     const known = db.get('wa_groups'); if (!known || known.includes(jid)) return;
     const g = await group(jid); if (!g.participants?.some((p) => [p.id, p.lid, p.phoneNumber].some((x) => x && mine.includes(plainJid(x))))) return;
     if (db.get('wa_groups').includes(jid)) return; // two notices of one event
@@ -148,6 +150,20 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onOpen = () 
       }).filter((p) => !mine.includes(p.id));
     },
     async groups() { await loadGroups(); return [...groups.values()].filter((g) => !g.isCommunity).map((g) => ({ id: g.id, name: g.subject || 'קבוצה', size: g.participants?.length || 0 })); },
+    /** Opens a group of this number and one more. Who does not let strangers add them gets the group's invitation link instead. */
+    async openGroup(name, phone) {
+      if (state !== 'open') throw new Error('הוואטסאפ לא מחובר');
+      const s = sock; let done; creating = new Promise((r) => { done = r; });
+      try {
+        const g = await s.groupCreate(name.slice(0, 100), [`${phone}@s.whatsapp.net`]); if (!g?.id) throw new Error('וואטסאפ לא פתח את הקבוצה');
+        db.set('wa_groups', [...new Set([...(db.get('wa_groups') || []), g.id])]);
+        const full = await s.groupMetadata(g.id).catch(() => null), inside = !full || full.participants.length > 1; if (full) groups.set(g.id, full);
+        const code = inside ? '' : await s.groupInviteCode(g.id).catch(() => '');
+        return { id: g.id, invite: code ? `https://chat.whatsapp.com/${code}` : '', inside };
+      } finally { creating = null; done(); }
+    },
+    /** Is this number already in the group? */
+    async inGroup(jid, phone) { return ((await group(jid)).participants || []).some((p) => phoneOf(...[p.id, p.lid, p.phoneNumber].filter(Boolean)) === phone); },
     async lookup(phone) { const [r] = await sock.onWhatsApp(phone); return r?.exists ? plainJid(r.jid) : null; },
     async logout() { const s = sock; if (s && state === 'open') await s.logout().catch(() => {}); await stop(); wipe(); db.set('wa_linked', false); db.del('wa_since'); db.del('wa_groups'); detail = ''; me = ''; },
     async send(jid, content, { id, quoted }) { if (state !== 'open') throw new Error('הוואטסאפ לא מחובר'); return sock.sendMessage(jid, content, { messageId: id, ...(quoted ? { quoted } : {}) }); },

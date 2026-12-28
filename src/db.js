@@ -17,6 +17,9 @@ export function openDb(file) {
     CREATE TABLE IF NOT EXISTS alias(id TEXT PRIMARY KEY, wa TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY, name TEXT NOT NULL, saved INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS members(space TEXT, id TEXT, name TEXT, email TEXT, PRIMARY KEY(space, id));
+    CREATE TABLE IF NOT EXISTS relay(wa TEXT PRIMARY KEY, grp TEXT UNIQUE, at INTEGER);
+    CREATE TABLE IF NOT EXISTS rmap(grp TEXT, id TEXT, wa_id TEXT, from_me INTEGER, author TEXT, snippet TEXT, at INTEGER, own INTEGER, PRIMARY KEY(grp, id));
+    CREATE INDEX IF NOT EXISTS rmap_wa ON rmap(grp, wa_id);
     CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at INTEGER, level TEXT, what TEXT, detail TEXT);
   `);
   if (!db.prepare('PRAGMA table_info(links)').all().some((c) => c.name === 'hist')) db.exec('ALTER TABLE links ADD COLUMN hist INTEGER DEFAULT 0'); // earlier messages were already asked for
@@ -38,6 +41,7 @@ export function openDb(file) {
       run('DELETE FROM jobs WHERE done=1 AND at<?', now - 14 * DAY);
       run('DELETE FROM sent WHERE at<?', now - 14 * DAY);
       run('DELETE FROM map WHERE at<?', now - 90 * DAY);
+      run('DELETE FROM rmap WHERE at<?', now - 90 * DAY);
       run('DELETE FROM log WHERE at<?', now - 30 * DAY);
     },
   };

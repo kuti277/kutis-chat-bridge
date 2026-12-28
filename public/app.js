@@ -87,13 +87,14 @@ function home() {
 async function chats() {
   const list = await api('chats'), box = el('section', { className: 'card list' });
   const phone = el('input', { dir: 'ltr', type: 'tel', placeholder: '050-0000000', 'aria-label': 'מספר טלפון' }), name = el('input', { placeholder: 'שם (לא חובה)', 'aria-label': 'שם' }), groups = el('select', { 'aria-label': 'קבוצה' }, el('option', { value: '' }, 'בחירת קבוצה'));
-  const opened = async (b) => { const r = await api('chats/open', b); toast(`נפתח מרחב: ${r.name}`); drawn = ''; draw(); };
+  const opened = async (b) => { const r = b.reopen ? await api('chats/reopen', { wa: b.reopen }) : await api('chats/open', b); toast(`נפתח מרחב: ${r.name}`); drawn = ''; draw(); };
   const search = el('input', { type: 'search', placeholder: 'חיפוש שיחה', 'aria-label': 'חיפוש שיחה', oninput: () => fill() });
   const fill = () => {
     const shown = list.filter((c) => c.name.includes(search.value.trim()));
     box.replaceChildren(...(shown.length ? shown.map((c) => el('div', { className: 'item' },
       el('div', {}, el('b', {}, c.name), el('span', { className: 'hint' }, [c.is_group ? 'קבוצה' : 'שיחה פרטית', when(c.last_at), c.waiting && `${c.waiting} ממתינות`].filter(Boolean).join(' · '))),
       c.uri && el('a', { className: 'btn small', href: c.uri, target: '_blank', rel: 'noopener' }, "פתיחה בצ'אט"),
+      c.uri && btn('מרחב חדש', async () => { if (confirm(`לפתוח מרחב חדש לשיחה "${c.name}"?\nהמרחב הנוכחי יישאר בצ'אט, אבל לא יהיה מחובר יותר.`)) await opened({ reopen: c.wa }); }, 'small'),
       flip(!!c.on_, `סנכרון ${c.name}`, (on) => api('chats/toggle', { wa: c.wa, on })))) : [el('p', { className: 'empty' }, list.length ? 'אין שיחה בשם הזה' : 'עוד אין שיחות. הן מופיעות כאן כשמגיעה הודעה חדשה.')]));
   };
   fill();
@@ -102,6 +103,7 @@ async function chats() {
     el('section', { className: 'card' }, el('h2', {}, 'פתיחת מרחב בלי לחכות להודעה'),
       el('div', { className: 'row' }, el('div', { className: 'grow' }, phone), el('div', { className: 'grow' }, name), btn('פתיחה', () => opened({ phone: phone.value, name: name.value }), 'primary')),
       el('div', { className: 'row' }, el('div', { className: 'grow' }, groups), btn('פתיחה', () => { if (!groups.value) throw new Error('צריך לבחור קבוצה'); return opened({ group: groups.value }); }, 'primary')),
+      el('p', { className: 'hint' }, "למרחב שנפתח מגרסה 1.6.0 אפשר לצרף גם אנשים מחוץ לארגון, כמו כתובות gmail. לשיחה ותיקה לוחצים \"מרחב חדש\"."),
       el('p', { className: 'hint' }, "קבוצה חדשה שמצרפים אליה את המספר בוואטסאפ נפתחת לבד. אפשר גם לפתוח בגוגל צ'אט מרחב חדש ששמו מספר טלפון ולכתוב בו, וההודעה תישלח למספר הזה.")),
     list.length > 8 && el('div', { className: 'field' }, search), box];
 }
@@ -112,12 +114,17 @@ function settings() {
   const save = async (b, say) => { state.settings = await api('settings', b); if (say) toast('נשמר'); };
   const line = (key, title, hint) => el('div', { className: 'setting' }, el('div', {}, el('b', {}, title), el('span', { className: 'hint' }, hint)), flip(s[key], title, (v) => save({ [key]: v })));
   const my = el('input', { value: s.myName, id: 'my' }), mem = el('textarea', { value: s.members.join('\n'), rows: 3, dir: 'ltr', id: 'mem' }), robot = el('input', { type: 'file', accept: '.json,application/json', 'aria-label': 'מפתח האפליקציה' });
+  const rel = el('input', { value: s.relayPhone ? `0${s.relayPhone}`.replace(/^0972/, '0').replace(/^0(?=[1-9]\d{9,}$)/, '+') : '', id: 'mine', type: 'tel', dir: 'ltr', placeholder: '050-0000000' });
   return [el('h1', {}, 'הגדרות'),
     el('section', { className: 'card' }, line('groups', 'קבוצות', 'להעביר הודעות מקבוצות'), line('privateChats', 'שיחות פרטיות', 'להעביר גם שיחות של אדם מול אדם'), line('namesInPrivate', 'שם הכותב גם בשיחה פרטית', 'כבוי: אנשים שכותבים איתך בפרטי יקבלו את ההודעה בלי השם שלך מעליה'), line('history', 'הודעות קודמות', "כששיחה נפתחת בצ'אט, להביא אליה עד 100 הודעות אחרונות מוואטסאפ, עם התאריך")),
     el('section', { className: 'card' },
       el('label', { className: 'field', htmlFor: 'my' }, el('b', {}, 'השם שלי'), el('span', { className: 'hint' }, 'מופיע מעל הודעות שכתבת. ריק: השם מוואטסאפ או מגוגל.'), my),
       mine ? el('p', { className: 'hint' }, "כדי להוסיף אנשים למרחב, פותחים אותו בגוגל צ'אט ומוסיפים אותם שם. הם יראו את השיחה ויוכלו לענות בשם המספר שלך.") : el('label', { className: 'field', htmlFor: 'mem' }, el('b', {}, 'מי עוד יהיה בכל מרחב'), el('span', { className: 'hint' }, 'כתובת בכל שורה, גם ‎@gmail.com. הם יראו את כל השיחות ויוכלו לענות בשם המספר שלך. חל על מרחבים שייפתחו מעכשיו.'), mem),
       btn('שמירה', () => save({ myName: my.value, ...(mine ? {} : { members: mem.value }) }, true), 'primary')),
+    el('section', { className: 'card' }, el('h2', {}, 'לענות מהטלפון הרגיל שלי'), el('p', {}, 'לכל מי שכותב למספר שמחובר לגשר נפתחת קבוצת וואטסאפ, ובה גם המספר הרגיל שלך. מה שכותבים בקבוצה נשלח לאותו אדם מהמספר שמחובר לגשר.'),
+      el('label', { className: 'field', htmlFor: 'mine' }, el('b', {}, 'המספר הרגיל שלי'), rel), el('div', { className: 'row' }, btn('שמירת המספר', () => save({ relayPhone: rel.value, ...(rel.value ? {} : { relay: false }) }, true), 'primary')),
+      line('relay', 'לפתוח קבוצות', 'קבוצה נפתחת כשמגיעה הודעה חדשה, לכל היותר אחת בדקה ו-30 ביום'), line('relayGroups', 'גם לקבוצות', 'לפתוח כך גם לקבוצות שהמספר של הגשר חבר בהן'),
+      el('p', { className: 'hint' }, 'לפני שמדליקים, שומרים בטלפון הרגיל את המספר של הגשר באנשי הקשר. אחרת וואטסאפ עלולה לא לצרף אותך, ואז יישלח אליך קישור הצטרפות. פתיחה של הרבה קבוצות מעלה את הסיכוי שהמספר של הגשר ייחסם. כל מי שתצרף לקבוצה כזאת יוכל לענות בשם המספר.')),
     el('section', { className: 'card' }, el('h2', {}, 'תיוג אנשים'), el('p', {}, "כותבים @ ואחריו את השם כפי שהוא מופיע בשיחה, למשל ‎@דנה כהן. אפשר גם שם פרטי, אם יש רק אחד כזה."), el('ul', {}, el('li', {}, "מהצ'אט: מתייג משתתף בקבוצת הוואטסאפ, גם לפי מספר טלפון."), el('li', {}, "מוואטסאפ: מתייג בצ'אט מי שכבר כתב באותו מרחב."))),
     !mine && el('section', { className: 'card' }, el('div', { className: 'cardhead' }, el('h2', {}, 'התראות לחשבון המחובר עצמו'), g.robot && el('span', { className: 'tag ok' }, 'פעיל')),
       el('p', {}, "גוגל לא מתריעה על הודעות שהחשבון שלך שולח, והגשר כותב בשמו. מי שמקבל את ההודעות בחשבון אחר יקבל התראות כרגיל. כדי לקבל התראות גם בחשבון המחובר, מעלים מפתח JSON של Service account מאותו פרויקט, וההודעות יגיעו מהאפליקציה."),

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { BufferJSON } from '@whiskeysockets/baileys';
-import { readContent } from './content.js';
+import { carry, readContent } from './content.js';
 import { forChat, forWhatsApp, MAX_CHAT } from './media.js';
 import { bold, cleanName, fromChatText, phoneName, snippet, split, splitTags, toChatText } from './text.js';
 import { OWN_ID } from './google.js';
@@ -18,7 +18,7 @@ const DAY = 86_400_000, GIVE_UP = 3 * DAY, MIN = 60_000;
  */
 export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900 }) {
   const running = new Map(), locks = new Map(), retry = new Map();
-  let filled = false, problem = '', timer = null, ticking = false, lastList = 0, roomsAt = 0, cold = 0, hasActivity = false, waNext = 0;
+  let filled = false, problem = '', timer = null, ticking = false, lastList = 0, roomsAt = 0, groupNext = 0, cold = 0, hasActivity = false, waNext = 0;
   const link = (id) => db.one('SELECT * FROM links WHERE wa=?', id);
   const active = () => settings().active && gc.configured();
 
@@ -28,7 +28,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     const found = [...ids, known].filter(Boolean).map(link).find(Boolean);
     let id = found?.wa || known || ids[0];
     if (id.endsWith('@lid') && !ids[0].endsWith('@lid')) { // the phone number became known: it is the better key
-      if (found) db.tx(() => { for (const t of ['links', 'map', 'jobs']) db.run(`UPDATE ${t} SET wa=? WHERE wa=?`, ids[0], id); });
+      if (found) db.tx(() => { for (const t of ['links', 'map', 'jobs', 'relay']) db.run(`UPDATE ${t} SET wa=? WHERE wa=?`, ids[0], id); });
       db.run('UPDATE alias SET wa=? WHERE wa=?', ids[0], id); id = ids[0];
     }
     for (const x of ids) if (x !== id) db.run('INSERT OR REPLACE INTO alias VALUES(?,?)', x, id);
@@ -41,6 +41,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   /* ---------- WhatsApp -> Chat ---------- */
   async function fromWhatsApp(m) {
     if (!active() || db.one('SELECT 1 FROM sent WHERE wa_id=?', m.id)) return false;
+    const mine = m.isGroup && db.one('SELECT wa FROM relay WHERE grp=?', m.ids[0]); if (mine) return fromRelay(mine.wa, m);
     const s = settings(); if (m.isGroup ? !s.groups : !s.privateChats) return false;
     const c = readContent(m.raw); if (!c) return false;
     const id = resolve(m.ids), l = ensure(id, m.chatName, m.isGroup);
@@ -51,8 +52,77 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     const added = enqueue('wa2gc', id, key, { id: m.id, fromMe: m.fromMe, authors: m.authors, author: m.author, at: m.at, raw: m.raw });
     db.run('UPDATE links SET last_at=? WHERE wa=?', now(), id);
     if (added) run('wa2gc', id);
+    if (added) toPhone(l, m, c);
     if (added && !change) askHistory(l, { jid: m.raw.key.remoteJid, id: m.id, fromMe: m.fromMe, at: m.at });
     return !!added;
+  }
+
+  /* ---------- the owner's regular phone: a WhatsApp group for each chat ---------- */
+  /** Sends once, whatever happens in between; the echo that comes back is recognised by the id recorded before. */
+  async function deliver(jid, content, mid, quoted) {
+    if (p2done.has(mid)) return;
+    db.run('INSERT OR IGNORE INTO sent VALUES(?,?)', mid, now());
+    const wait = waNext - Date.now(); waNext = Math.max(Date.now(), waNext) + pause; if (wait > 0) await new Promise((r) => { setTimeout(r, wait); });
+    await wa.send(jid, content, { id: mid, quoted });
+    p2done.add(mid); if (p2done.size > 5000) p2done.delete(p2done.values().next().value);
+  }
+  const remember = (grp, id, waId_, fromMe, authors, text, own = true) => db.run('INSERT OR REPLACE INTO rmap VALUES(?,?,?,?,?,?,?,?)', grp, id, waId_, fromMe ? 1 : 0, JSON.stringify(authors || []), snippet(text), now(), own ? 1 : 0);
+  /** How WhatsApp points at a message inside the group: written there by the bridge, or by the regular phone. */
+  const inGroup = (r) => ({ remoteJid: r.grp, id: r.id, fromMe: !!r.own, ...(r.own ? {} : { participant: JSON.parse(r.author).at(-1) }) });
+  function toPhone(l, m, c) {
+    const s = settings(); if (!s.relay || !s.relayPhone || (l.is_group && !s.relayGroups) || l.wa === `${s.relayPhone}@s.whatsapp.net`) return;
+    const open = db.one('SELECT 1 FROM relay WHERE wa=?', l.wa); if (!open && (m.fromMe || c.revoke || c.edit || c.react)) return; // a group opens when someone writes to me
+    enqueue('relay', l.wa, `relay|${l.wa}|${m.id}`, { id: m.id, fromMe: m.fromMe, authors: m.authors, author: m.author, raw: m.raw }); run('relay', l.wa);
+  }
+  async function openRelay(l) {
+    const { relayPhone } = settings();
+    if (l.is_group && await wa.inGroup(l.wa, relayPhone)) return null; // the regular phone sees this group anyway
+    // many new groups in a row are what gets a number blocked
+    const today = db.one('SELECT COUNT(*) n FROM relay WHERE at>?', now() - DAY).n, wait = today >= 30 ? 60 * MIN : groupNext - now(); if (wait > 0) throw Object.assign(new Error('ממתין לפתיחת קבוצה'), { wait, early: true });
+    groupNext = now() + MIN;
+    const g = await wa.openGroup(l.name, relayPhone); db.run('INSERT OR REPLACE INTO relay VALUES(?,?,?)', l.wa, g.id, now()); db.log('info', 'קבוצה לטלפון שלי', l.name);
+    if (!g.inside) {
+      if (g.invite) await deliver(`${relayPhone}@s.whatsapp.net`, { text: `קבוצה חדשה לשיחה עם ${bold(l.name)}. כדי להצטרף:\n${g.invite}` }, waId(`invite|${g.id}`));
+      db.log('error', 'קבוצה לטלפון שלי', `${l.name}: וואטסאפ לא צירף את המספר שלך, ונשלח אליו קישור הצטרפות. כדי שזה יקרה לבד, שומרים את המספר של הגשר באנשי הקשר בטלפון הרגיל`);
+    }
+    return g.id;
+  }
+  async function toRelay(id, p) {
+    const l = link(id), c = readContent(p.raw); if (!l?.on_ || !c || !settings().relay) return;
+    const grp = db.one('SELECT grp FROM relay WHERE wa=?', id)?.grp || await openRelay(l); if (!grp) return;
+    const copies = (x) => db.all('SELECT * FROM rmap WHERE grp=? AND wa_id=? ORDER BY at, id', grp, x), head = bold(p.fromMe ? settings().myName || wa.myName() || 'אני' : p.author || 'וואטסאפ'), mid = (n) => waId(`relay|${id}|${p.id}|${n}`);
+    if (c.revoke || c.edit) {
+      const first = copies(c.revoke || c.edit)[0]; if (!first || !!first.from_me !== !!p.fromMe || (!p.fromMe && !p.authors.some((a) => JSON.parse(first.author).includes(a)))) return;
+      if (c.edit) await deliver(grp, { text: `${head}\n✏️ ${c.text}` }, mid(0)); else for (const [i, r] of copies(c.revoke).entries()) await deliver(grp, { delete: inGroup(r) }, mid(i));
+      return;
+    }
+    if (c.react) { const r = copies(c.react).at(-1); if (r) await deliver(grp, l.is_group ? { text: `${head}\n${c.text}` } : { react: { text: c.text, key: inGroup(r) } }, mid(0), l.is_group ? quoteOf(r) : undefined); return; }
+    const q = c.quote && copies(c.quote.id).at(-1);
+    if (c.quote && !q) c.text = `> ${snippet(c.quote.text) || 'הודעה'}\n${c.text}`;
+    for (const [i, content] of carry(p.raw, c, head).entries()) { await deliver(grp, content, mid(i), i || !q ? undefined : quoteOf(q)); remember(grp, mid(i), p.id, p.fromMe, p.authors, c.text || c.media?.label); }
+  }
+  const quoteOf = (r) => ({ key: inGroup(r), message: { conversation: r.snippet || 'הודעה' } });
+
+  /** Written in one of these groups, by whoever is in it: goes to the person, and to Chat. */
+  function fromRelay(id, m) {
+    const l = link(id), c = readContent(m.raw); if (!l || !c) return false;
+    const added = enqueue('back', id, `back|${m.ids[0]}|${m.id}`, { grp: m.ids[0], id: m.id, authors: m.authors, at: m.at, raw: m.raw }); if (added) run('back', id); return !!added;
+  }
+  async function toPerson(id, p) {
+    const l = link(id), c = readContent(p.raw); if (!c) return;
+    const row = (x) => db.one('SELECT * FROM rmap WHERE grp=? AND id=?', p.grp, x), mid = (n) => waId(`back|${p.grp}|${p.id}|${n}`);
+    const target = (r) => ({ remoteJid: id, id: r.wa_id, fromMe: !!r.from_me, ...(l.is_group && !r.from_me ? { participant: JSON.parse(r.author).at(-1) } : {}) });
+    const toGoogle = (raw, key) => { if (l.on_ && enqueue('wa2gc', id, `wa|${id}|${key}`, { id: key, fromMe: true, authors: [], author: '', at: p.at, raw })) run('wa2gc', id); };
+    if (c.revoke || c.edit) {
+      const r = row(c.revoke || c.edit); if (!r || !JSON.parse(r.author).some((a) => p.authors.includes(a))) return; // only my own words from this group
+      const key = { remoteJid: id, id: r.wa_id, fromMe: true };
+      await deliver(id, c.revoke ? { delete: key } : { text: c.text, edit: key }, mid(0));
+      toGoogle({ key: { ...p.raw.key, id: mid(0) }, message: { protocolMessage: { type: c.revoke ? 0 : 14, key: { id: r.wa_id }, ...(c.edit ? { editedMessage: { conversation: c.text } } : {}) } } }, mid(0)); return;
+    }
+    if (c.react) { const r = row(c.react); if (r) await deliver(id, { react: { text: c.text, key: target(r) } }, mid(0)); return; }
+    const q = c.quote && row(c.quote.id);
+    for (const [i, content] of carry(p.raw, c).entries()) await deliver(id, content, mid(i), q ? { key: target(q), message: { conversation: q.snippet || 'הודעה' } } : undefined);
+    remember(p.grp, p.id, mid(0), true, p.authors, c.text || c.media?.label, false); toGoogle(p.raw, mid(0));
   }
 
   /** A line from the bridge itself. It is remembered as such, or it would be read back and sent to WhatsApp. */
@@ -85,7 +155,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
 
   /** A group I was just added to gets its space right away, before anyone writes. */
   function fromGroup({ id, name }) {
-    if (!active() || !settings().groups || link(id)) return false;
+    if (!active() || !settings().groups || link(id) || db.one('SELECT 1 FROM relay WHERE grp=?', id)) return false;
     ensure(id, name, true); enqueue('wa2gc', id, `open|${id}`, { open: true }); run('wa2gc', id); return true;
   }
 
@@ -167,13 +237,15 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
    * nothing starts until the connected account itself has written in the space.
    */
   async function fromSpaces(list) {
-    const acc = gc.status().account?.id || '', had = db.get('rooms', null), first = had?.acc !== acc, rooms = first ? { acc, at: now(), list: {} } : had, before = JSON.stringify(rooms.list);
+    const acc = gc.status().account?.id || '', had = db.get('rooms', null), first = had?.acc !== acc, rooms = first ? { acc, at: now(), began: now(), list: {} } : had, before = JSON.stringify(rooms.list);
+    const settling = now() - (rooms.began || 0) < 2 * MIN; // the side list fills up slowly: what shows in the first minutes was there before
     const links = new Map(db.all('SELECT wa, space, name FROM links WHERE space IS NOT NULL').map((l) => [l.space, l])), since = (roomsAt || rooms.at) - MIN;
+    if (first && !list.length && links.size) return; // the page has not shown its list yet
     for (const s of list) {
       const name = cleanName(s.displayName), l = links.get(s.name); if (!name) continue;
       if (l) { if (l.name !== name) db.run('UPDATE links SET name=? WHERE wa=?', name, l.wa); delete rooms.list[s.name]; continue; } // renamed in Chat
       let r = rooms.list[s.name];
-      if (!r) r = rooms.list[s.name] = first ? { n: name, old: 1 } : { n: name, from: since, go: 1 };
+      if (!r) r = rooms.list[s.name] = settling ? { n: name, old: 1 } : { n: name, from: since, go: 1 };
       else if (r.n !== name) r = rooms.list[s.name] = { n: name, from: r.bad ? r.from : since, go: 1 };
       const phone = phoneName(name); if (r.old || !phone) continue;
       if (!settings().privateChats) { r.from = now(); continue; }
@@ -248,13 +320,11 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (mentions.length && (content.text ?? content.caption)) content.mentions = mentions;
       const mid = waId(`${m.name}|${i}`);
       if (p2done.has(mid)) continue;
-      // recorded before sending, so the echo that comes back from WhatsApp is recognised
-      db.run('INSERT OR IGNORE INTO sent VALUES(?,?)', mid, now());
-      const wait = waNext - Date.now(); waNext = Math.max(Date.now(), waNext) + pause; if (wait > 0) await new Promise((r) => { setTimeout(r, wait); });
-      await wa.send(id, content, { id: mid, quoted }); quoted = undefined;
-      p2done.add(mid); if (p2done.size > 5000) p2done.delete(p2done.values().next().value);
+      await deliver(id, content, mid, quoted); quoted = undefined;
       db.run('INSERT OR REPLACE INTO map VALUES(?,?,?,1,?,?,?,0,?)', m.name, id, mid, '[]', snippet(content.text ?? content.caption ?? text ?? ''), m.thread?.name || '', now());
       askHistory(l, { jid: id, id: mid, fromMe: true, at: now() }, MIN); l.hist = 1; // a chat that was opened from this side; the phone needs a moment to receive the message
+      const grp = settings().relay && db.one('SELECT grp FROM relay WHERE wa=?', id)?.grp; // the regular phone sees what was written in Chat too
+      if (grp) { const gid = waId(`gc|${grp}|${mid}`), { mentions: _, ...same } = content; await deliver(grp, same, gid).then(() => remember(grp, gid, mid, true, [], content.text ?? content.caption ?? ''), (e) => db.log('error', 'קבוצה לטלפון שלי', e.message)); }
     }
   }
   const p2done = new Set();
@@ -268,7 +338,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   }
 
   /* ---------- queue ---------- */
-  const up = { wa2gc: () => gc.ready(), hist: () => wa.ready() && gc.ready(), gc2wa: () => wa.ready() && gc.ready() };
+  const up = { wa2gc: () => gc.ready(), hist: () => wa.ready() && gc.ready(), gc2wa: () => wa.ready() && gc.ready(), relay: () => wa.ready(), back: () => wa.ready() };
   function run(dir, id) {
     const lane = `${dir}|${id}`; if (running.has(lane)) return running.get(lane);
     const old = [...running.keys()].filter((k) => k.startsWith('hist|')).length;
@@ -280,17 +350,18 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
         if (!j || j.next_at > now()) return;
         const payload = JSON.parse(j.payload, BufferJSON.reviver); payload.tries = j.tries;
         try {
-          await { wa2gc: toChat, gc2wa: toWhatsApp, hist: toHistory }[dir](id, payload);
+          await { wa2gc: toChat, gc2wa: toWhatsApp, hist: toHistory, relay: toRelay, back: toPerson }[dir](id, payload);
           db.run('UPDATE jobs SET done=1, payload=NULL, error=NULL WHERE id=?', j.id);
         } catch (e) {
           if (!up[dir]()) return; // went offline in the middle: not the message's fault
-          const l = link(id);
-          if (dir !== 'gc2wa' && e.status === 404 && l?.space && !(await gc.exists(l.space).catch(() => true))) {
+          const l = link(id), google = dir === 'wa2gc' || dir === 'hist';
+          if (dir === 'relay' && [403, 404].includes(e.output?.statusCode) && db.run('DELETE FROM relay WHERE wa=?', id).changes) e.early = true; // the group is gone: a new one opens
+          if (google && e.status === 404 && l?.space && !(await gc.exists(l.space).catch(() => true))) {
             db.run('UPDATE links SET space=NULL, gen=gen+1 WHERE wa=?', id); db.log('info', 'מרחב נמחק', `${l.name}: ייפתח מרחב חדש`); e.permanent = false;
           }
-          if (dir !== 'gc2wa' && l?.as_bot && l.space && (e.status === 403 || e.status === 404)) { db.run('UPDATE links SET as_bot=0 WHERE wa=?', id); e.permanent = false; } // the app was removed: go on as the user
+          if (google && l?.as_bot && l.space && (e.status === 403 || e.status === 404)) { db.run('UPDATE links SET as_bot=0 WHERE wa=?', id); e.permanent = false; } // the app was removed: go on as the user
           if (e.status === 403) e.permanent = false; // an access problem of the whole space, not of this message
-          if (e.permanent || now() - j.at > GIVE_UP) { db.run('UPDATE jobs SET done=1, payload=NULL, error=? WHERE id=?', e.message, j.id); db.log('error', dir === 'gc2wa' ? 'לא עבר לוואטסאפ' : 'לא עבר לצ\'אט', `${l?.name || ''}: ${e.message}`); } else {
+          if (e.permanent || now() - j.at > GIVE_UP) { db.run('UPDATE jobs SET done=1, payload=NULL, error=? WHERE id=?', e.message, j.id); db.log('error', google ? 'לא עבר לצ\'אט' : 'לא עבר לוואטסאפ', `${l?.name || ''}: ${e.message}`); } else {
             db.run('UPDATE jobs SET tries=tries+?, next_at=?, error=? WHERE id=?', e.early ? 0 : 1, now() + (e.wait ?? Math.min(5 * MIN, 2000 * 2 ** j.tries)), e.message, j.id);
             if (!e.early && retry.get(lane) !== e.message) { retry.set(lane, e.message); db.log('error', 'ניסיון חוזר', `${l?.name || ''}: ${e.message}`); }
             return;
@@ -339,6 +410,14 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     async idle() { while (running.size) await Promise.allSettled([...running.values()]); },
     problem: () => problem,
     async open(id, name, isGroup) { let l = ensure(id, name, isGroup); if (!l.on_) this.toggle(id, true); if (!l.space) l = await openSpace(link(id)); return l; },
+    /** A new space for a chat that has one, for example to let people from outside in. The old one stays in Chat as it is. */
+    async reopen(id) {
+      const l = link(id); if (!l) throw new Error('השיחה לא נמצאה');
+      const last = db.one("SELECT wa_id, from_me, at FROM map WHERE wa=? AND wa_id<>'' ORDER BY at DESC LIMIT 1", id);
+      db.run('UPDATE links SET gen=gen+1 WHERE wa=?', id); const n = await openSpace(link(id));
+      db.tx(() => { db.run("DELETE FROM jobs WHERE wa=? AND done=1 AND dir IN ('wa2gc','hist')", id); db.run('DELETE FROM map WHERE wa=?', id); db.run('UPDATE links SET hist=0 WHERE wa=?', id); });
+      if (last) askHistory(link(id), { jid: id, id: last.wa_id, fromMe: !!last.from_me, at: last.at }); return n;
+    },
     /** Switching on starts from now: what was written while it was off stays where it was. */
     toggle(id, on) { db.run('UPDATE links SET on_=?, cursor=CASE WHEN ? THEN ? ELSE cursor END WHERE wa=?', on ? 1 : 0, on ? 1 : 0, new Date(now()).toISOString(), id); if (!on) db.run('UPDATE jobs SET done=1, payload=NULL WHERE wa=? AND done=0', id); },
     resume() { db.run('UPDATE links SET cursor=?', new Date(now()).toISOString()); },

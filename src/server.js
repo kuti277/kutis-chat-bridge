@@ -21,7 +21,7 @@ const HOME = process.env.KUTIS_HOME || join(homedir(), 'KUTIS-Chat-Bridge');
 const VERSION = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
-const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, history: true, myName: '', members: [] };
+const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, history: true, relay: false, relayGroups: false, relayPhone: '', myName: '', members: [] };
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
 
 export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail } = {}) {
@@ -73,9 +73,15 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       waiting: db.one('SELECT COUNT(*) n FROM jobs WHERE done=0').n, chats: db.one('SELECT COUNT(*) n FROM links WHERE space IS NOT NULL').n,
       today: Object.fromEntries(db.all('SELECT dir, COUNT(*) n FROM jobs WHERE done=1 AND error IS NULL AND at>? GROUP BY dir', new Date().setHours(0, 0, 0, 0)).map((r) => [r.dir, r.n])),
     }),
-    'POST settings': (b) => {
+    'POST settings': (b) => bad(async () => {
       const s = { ...settings };
-      for (const k of ['active', 'groups', 'privateChats', 'namesInPrivate', 'history']) if (k in b) s[k] = !!b[k];
+      for (const k of ['active', 'groups', 'privateChats', 'namesInPrivate', 'history', 'relay', 'relayGroups']) if (k in b) s[k] = !!b[k];
+      if ('relayPhone' in b) {
+        s.relayPhone = phoneOf(b.relayPhone); if (b.relayPhone && !s.relayPhone) throw new Error('מספר הטלפון לא תקין');
+        if (s.relayPhone && s.relayPhone === wa.status().me) throw new Error('זה המספר שמחובר לגשר. צריך את המספר השני שלך');
+        if (s.relayPhone && s.relayPhone !== settings.relayPhone) { if (!wa.ready()) throw new Error('קודם צריך לחבר את הוואטסאפ'); if (!await wa.lookup(s.relayPhone)) throw new Error('למספר הזה אין וואטסאפ'); db.run('DELETE FROM relay'); } // the groups of another number stay with it
+      }
+      if (s.relay && !s.relayPhone) throw new Error('קודם שומרים את המספר הרגיל שלך');
       if ('myName' in b) s.myName = cleanName(b.myName);
       if ('members' in b) {
         const list = [...new Set(String(b.members).split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))], wrong = list.find((x) => !/^[\w.+-]+@[\w-]+(\.[\w-]+)+$/.test(x));
@@ -84,7 +90,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       }
       if (s.active !== settings.active) (s.active ? bridge.resume : bridge.suspend)();
       settings = s; db.set('settings', s); return s;
-    },
+    }),
     'POST wa/connect': async () => { wa.connect(); await new Promise((r) => { setTimeout(r, 300); }); return wa.status(); },
     'POST wa/logout': async () => { await wa.logout(); return wa.status(); },
     'POST google/mode': (b) => bad(async () => { if (b.mode !== 'browser' && b.mode !== 'official') throw new Error('אפשרות לא מוכרת'); if (b.mode === 'browser' && !window()) throw new Error('בשרת הזה חסרים הרכיבים לחיבור דרך הדפדפן'); if (b.mode !== mode()) { db.set('g_mode', b.mode); if (b.mode === 'official') await gmail.pause(); } return {}; }),
@@ -97,7 +103,8 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     'POST google/disconnect': async () => { await gc.disconnect(); return gc.status(); },
     'GET chats': () => db.all('SELECT l.wa, l.name, l.is_group, l.on_, l.uri, l.last_at, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM jobs j WHERE j.wa=l.wa AND j.done=0) waiting FROM links l ORDER BY l.last_at DESC LIMIT 500').map((c) => ({ ...c, uri: /^https:\/\//.test(c.uri || '') ? c.uri : '' })),
     'POST chats/toggle': (b) => { const l = db.one('SELECT wa FROM links WHERE wa=?', String(b.wa)); if (!l) throw new Fail(404, 'השיחה לא נמצאה'); bridge.toggle(l.wa, !!b.on); return {}; },
-    'GET groups': () => bad(async () => { const have = new Set(db.all('SELECT wa FROM links WHERE space IS NOT NULL').map((r) => r.wa)); return (await wa.groups()).filter((g) => !have.has(g.id)).sort((a, b) => a.name.localeCompare(b.name, 'he')); }),
+    'POST chats/reopen': (b) => bad(async () => { if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל'); return bridge.reopen(String(b.wa)); }),
+    'GET groups': () => bad(async () => { const have = new Set(db.all('SELECT wa FROM links WHERE space IS NOT NULL UNION SELECT grp FROM relay').map((r) => r.wa)); return (await wa.groups()).filter((g) => !have.has(g.id)).sort((a, b) => a.name.localeCompare(b.name, 'he')); }),
     'POST chats/open': (b) => bad(async () => {
       if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל');
       if (b.group) { const g = (await wa.groups()).find((x) => x.id === b.group); if (!g) throw new Error('הקבוצה לא נמצאה'); return bridge.open(g.id, g.name, true); }

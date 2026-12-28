@@ -2,9 +2,21 @@ import { normalizeMessageContent, getInteractiveResponse } from '@whiskeysockets
 
 const SILENT = new Set(['protocolMessage', 'reactionMessage', 'encReactionMessage', 'pollUpdateMessage', 'keepInChatMessage', 'pinInChatMessage', 'senderKeyDistributionMessage',
   'messageContextInfo', 'albumMessage', 'placeholderMessage', 'secretEncryptedMessage', 'encEventResponseMessage', 'encCommentMessage', 'call', 'botInvokeMessage', 'messageHistoryBundle', 'messageHistoryNotice']);
-const REVOKE = 0, EDIT = 14;
+const REVOKE = [0, 'REVOKE'], EDIT = [14, 'MESSAGE_EDIT']; // a message that waited in the queue carries the name and not the number
 const num = (v) => Number(v || 0);
 const phoneOfVcard = (v) => /waid=(\d+)/.exec(v || '')?.[1] || /TEL[^:]*:([+\d][\d\s-]+)/.exec(v || '')?.[1]?.trim() || '';
+
+/**
+ * The same message for another WhatsApp chat. Media goes on as it is, without passing through this computer;
+ * a kind that cannot carry a caption gets a line before it. key.fromMe keeps the "forwarded" label away.
+ */
+export function carry(raw, c, head = '') {
+  if (!c.media) return [{ text: [head, c.text].filter(Boolean).join('\n') }];
+  const message = structuredClone(normalizeMessageContent(raw.message)), type = Object.keys(message).find((k) => message[k] != null && !SILENT.has(k)), forward = { forward: { key: { ...raw.key, fromMe: true }, message: { [type]: message[type] } } };
+  if (type === 'imageMessage' || type === 'videoMessage') { message[type].caption = [head, c.text].filter(Boolean).join('\n'); return [forward]; }
+  if (type === 'documentMessage') { delete message[type].caption; if (!head && c.text) return [forward, { text: c.text }]; }
+  return head ? [{ text: [`${c.media.label} מאת ${head}`, c.text].filter(Boolean).join('\n') }, forward] : [forward];
+}
 
 /** Turns a raw WhatsApp message into { text, media, quote, edit, revoke, react, viewOnce, mentions }, or null when there is nothing to carry over. */
 export function readContent(raw) {
@@ -13,8 +25,8 @@ export function readContent(raw) {
   if (!c) return null;
   const p = c.protocolMessage;
   if (p) {
-    if (num(p.type) === REVOKE && p.key?.id) return { revoke: p.key.id };
-    if (num(p.type) === EDIT && p.key?.id && p.editedMessage) { const n = readContent({ message: p.editedMessage }); return n?.text ? { edit: p.key.id, text: n.text, mentions: n.mentions } : null; }
+    if (REVOKE.includes(p.type ?? 0) && p.key?.id) return { revoke: p.key.id };
+    if (EDIT.includes(p.type) && p.key?.id && p.editedMessage) { const n = readContent({ message: p.editedMessage }); return n?.text ? { edit: p.key.id, text: n.text, mentions: n.mentions } : null; }
     return null;
   }
   if (c.reactionMessage) return c.reactionMessage.text && c.reactionMessage.key?.id ? { react: c.reactionMessage.key.id, text: c.reactionMessage.text } : null; // an empty one takes a reaction back

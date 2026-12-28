@@ -125,6 +125,8 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
         const first = await tab.run(() => { const all = [...document.querySelectorAll('[role=menuitemradio]')]; return all.length ? all[0].getAttribute('aria-checked') === 'true' && all.slice(1).every((e) => e.getAttribute('aria-checked') !== 'true') : null; });
         if (first === false) throw temporary('לא הצלחתי להגדיר את המרחב כפרטי, ולכן הוא לא נוצר');
       }
+      // only an organisation's account has this choice, and it cannot be changed later: without it nobody from outside can be added
+      const open = await tab.run(page.allowOutside); if (open) { await wait(500); if (!await tab.run(page.allowOutside, true)) db.log('error', 'מרחב חדש', 'לא הצלחתי לאפשר צירוף של אנשים מחוץ לארגון'); }
       await tab.run((s) => { const e = document.querySelector(s); e.focus(); e.select(); }, box); await tab.cmd('Input.insertText', { text: name }); await wait(400);
       await click(await need('button[jsname=vAJl2]', 'הכפתור "יצירה"'));
       const s = await until(async () => { const x = await state(); return /^\/app\/chat\/[\w-]{6,}$/.test(x.path || '') && x.box ? x : null; }, 20_000, 300);
