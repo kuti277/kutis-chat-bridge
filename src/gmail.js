@@ -157,6 +157,7 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
       return [...new Set([...Object.keys(at), ...Object.keys(names)])].map((id) => ({ name: `spaces/${id}`, displayName: names[id] || '', ...(at[id] && seen.get(id) !== at[id] ? { lastActiveTime: new Date(at[id]).toISOString() } : {}) }));
     }),
     async upload(space, file) {
+      await guarded(ensure); // a browser that starts later would clear the folder
       const folder = join(files, randomUUID()); await mkdir(folder, { recursive: true });
       const path = join(folder, file.name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '') || 'file'); await writeFile(path, file.buf);
       return { path, folder, size: file.buf.length };

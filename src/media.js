@@ -8,7 +8,7 @@ export const MAX_CHAT = 200 * 1024 * 1024;
 const BLOCKED = /\.(ade|adp|apk|bat|cab|chm|cmd|com|cpl|dll|dmg|exe|hta|ins|isp|jar|js|jse|lib|lnk|mde|msc|msi|msp|mst|nsh|pif|scr|sct|shb|sys|vb|vbe|vbs|vxd|wsc|wsf|wsh)$/i;
 const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'video/mp4': 'mp4', 'video/3gpp': '3gp', 'video/quicktime': 'mov', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/aac': 'aac', 'application/pdf': 'pdf' };
 // the demuxer is always named: letting ffmpeg guess would let a crafted file act as a playlist that reads local files
-const DEMUX = { 'image/gif': 'gif', 'video/quicktime': 'mov', 'video/3gpp': 'mov', 'video/mp4': 'mov', 'video/webm': 'matroska', 'video/x-matroska': 'matroska', 'audio/ogg': 'ogg' };
+const DEMUX = { 'image/gif': 'gif', 'video/quicktime': 'mov', 'video/3gpp': 'mov', 'video/mp4': 'mov', 'video/webm': 'matroska', 'video/x-matroska': 'matroska', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp4': 'mov', 'audio/x-m4a': 'mov', 'audio/aac': 'aac' };
 
 let has;
 const ffmpegReady = () => (has ??= new Promise((ok) => { const p = spawn('ffmpeg', ['-version'], { stdio: 'ignore', windowsHide: true }); p.on('error', () => ok(false)); p.on('exit', (c) => ok(c === 0)); }));
@@ -28,6 +28,8 @@ async function ffmpeg(buf, mime, ext, args, timeout = 300_000) {
   } finally { await rm(dir, { recursive: true, force: true }).catch(() => {}); }
 }
 const MP4 = ['-movflags', '+faststart', '-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:v', 'libx264', '-preset', 'veryfast'];
+// Chat shows a sound file as a card without a player, but plays a video inside the message: a recording becomes its sound wave with the sound
+const WAVE = ['-filter_complex', 'color=c=0xe8f0fe:s=640x160:r=2[bg];[0:a]aformat=channel_layouts=mono,showwavespic=s=600x130:colors=0x1a73e8[w];[bg][w]overlay=20:15:eof_action=repeat,format=yuv420p[v]', '-map', '[v]', '-map', '0:a:0', '-shortest', '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', '-g', '4', '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart'];
 const stamp = (ms) => new Date(ms).toISOString().slice(0, 19).replace(/[:T]/g, '-');
 
 /** WhatsApp file -> { buf, mime, name } that Chat can show, or { note } when Chat will not accept it. */
@@ -40,6 +42,7 @@ export async function forChat(buf, m, at = Date.now()) {
       return pages > 1 ? pack(await sharp(buf, { animated: true }).gif().toBuffer(), 'image/gif') : pack(await sharp(buf).png().toBuffer(), 'image/png');
     } catch { return pack(buf, 'image/webp'); }
   }
+  if (m.kind === 'audio') { const mp4 = await ffmpeg(buf, m.mime, 'mp4', WAVE); if (mp4) return pack(mp4, 'video/mp4', `recording-${stamp(at)}.mp4`); }
   if (m.mime === 'audio/ogg') { const mp3 = await ffmpeg(buf, m.mime, 'mp3', ['-vn', '-b:a', '64k']); if (mp3) return pack(mp3, 'audio/mpeg'); }
   const name = m.name ? m.name.replace(/[\\/\r\n"]/g, '_').slice(-150) : '';
   if (BLOCKED.test(name)) return { note: `[הקובץ ${name} לא הועבר: גוגל צ'אט חוסם קבצים מהסוג הזה]` };
