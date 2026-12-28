@@ -11,7 +11,7 @@ import * as page from '../src/page.js';
 const msg = (id, inner, o = {}) => `<div data-topic-id="${id}"><div data-id="${id}" data-user-id="${o.user || 7}"><span data-member-id="user/${o.kind || 'human'}/${o.user || 7}" data-name="דנה כהן" data-hovercard-id="dana@x.co">דנה</span><i data-absolute-timestamp="${o.at || 1798409348502}"></i>${inner}</div></div>`;
 const body = (h) => `<div jsname="bgckF">${h}</div>`;
 const DL = 'https://chat.google.com/api/get_attachment_url?url_type=DOWNLOAD_URL&amp;attachment_token=';
-const html = `<title>x</title><div role="listitem" data-group-id="space/AAA" data-display-timestamp="5"><span><bdi>050-111 2222</bdi></span><bdi>טקסט</bdi></div><div role="listitem" data-group-id="dm/BBB" data-display-timestamp="6">b</div>
+const html = `<title>x</title><div role="listitem" data-group-id="space/AAA" data-display-timestamp="5"><span><bdi>050-111 2222</bdi></span><bdi>טקסט</bdi></div><div role="listitem" data-group-id="space/AAA" data-display-timestamp="4">שורה בדף הבית</div><div role="listitem" data-group-id="dm/BBB" data-display-timestamp="6">b</div>
 ${msg('m1', body('<span style="font-weight: bold;">דנה</span><br>שלום <img data-emoji="😀" alt="😀" src="data:,"> <a href="https://a.co/x">קישור</a> <a href="https://b.co">https://b.co</a>'))}
 ${msg('m2', `<div role="button" aria-label="תמונה, a.png."><img alt="a.png" src="data:,"></div>`)}
 ${msg('m3', `<div data-media-type="video" data-media-url="https://chat.google.com/v?content_type=video%2Fwebm"></div><a href="${DL}1">x</a><a href="${DL}1">y</a>`)}

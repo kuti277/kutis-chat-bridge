@@ -17,10 +17,10 @@ export function rows() {
   return out;
 }
 
-/** The name of every space in the side list. */
+/** The name of every space in the side list. The home page lists the same spaces again, without a name there. */
 export function names() {
   const out = {};
-  for (const e of document.querySelectorAll('[role=listitem][data-group-id^="space/"]')) if (!e.dataset.topicId) out[e.dataset.groupId.split('/')[1]] = e.querySelector('bdi')?.textContent.trim() || '';
+  for (const e of document.querySelectorAll('[role=listitem][data-group-id^="space/"]')) if (!e.dataset.topicId) out[e.dataset.groupId.split('/')[1]] ||= e.querySelector('bdi')?.textContent.trim() || '';
   return out;
 }
 
