@@ -14,6 +14,34 @@ async function api(path, body) {
 }
 const act = (fn) => async (e) => { const b = e?.currentTarget; if (b?.tagName === 'BUTTON') b.disabled = true; try { await fn(e); } catch (x) { toast(x.message, true); } finally { if (b?.tagName === 'BUTTON') b.disabled = false; } };
 const btn = (label, fn, cls = '') => el('button', { className: `btn ${cls}`, type: 'button', onclick: act(fn) }, label);
+/** What of an export goes in: which days, which writers, written messages or files. A file that carries the name of another chat is asked about first. */
+const choose = (first) => new Promise((done) => {
+  const veil = el('div', { className: 'veil', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'pickTitle' }), iso = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  const close = (r) => { document.removeEventListener('keydown', esc); veil.remove(); done(r); }, esc = (e) => { if (e.key === 'Escape') close({ go: false, file: veil.dataset.file }); };
+  const show = (j) => {
+    veil.dataset.file = j.file;
+    const from = el('input', { type: 'date', id: 'pickFrom', value: iso(j.from), min: iso(j.from), max: iso(j.to) }), to = el('input', { type: 'date', id: 'pickTo', value: iso(j.to), min: iso(j.from), max: iso(j.to) });
+    const text = el('input', { type: 'checkbox', checked: true }), files = el('input', { type: 'checkbox', checked: true }), who = j.authors.map(() => el('input', { type: 'checkbox', checked: true }));
+    const per = j.authors.map((_, i) => j.rows.filter((r) => r[1] === i).length), total = el('b', { 'aria-live': 'polite' });
+    const pick = () => ({ from: from.value ? new Date(`${from.value}T00:00:00`).getTime() : 0, to: to.value ? new Date(`${to.value}T23:59:59.999`).getTime() : 8e15, authors: j.authors.filter((_, i) => who[i].checked), text: text.checked, files: files.checked });
+    const go = btn(j.other ? 'כן, להכניס לכאן' : 'ייבוא', () => close({ go: true, file: j.file, pick: pick(), name: j.name }), 'primary');
+    const count = () => { const p = pick(), n = j.rows.filter((r) => r[0] >= p.from && r[0] <= p.to && who[r[1]].checked && (r[2] ? p.files : p.text)).length; total.textContent = n ? `ייכנסו ${n} הודעות` : 'לפי הבחירה הזאת לא תיכנס אף הודעה'; go.disabled = !n; };
+    const all = (on) => { for (const w of who) w.checked = on; count(); };
+    veil.replaceChildren(el('div', { className: 'card', oninput: count },
+      el('h2', { id: 'pickTitle' }, `ייבוא אל "${j.name}"`),
+      j.other && el('div', { className: 'note', role: 'alert' }, el('b', {}, 'הקובץ הזה נראה של שיחה אחרת'), el('p', {}, `לפי השם שלו זה ייצוא של "${j.other}", ולא של "${j.name}". האם להכניס אותו לכאן?`),
+        j.match && el('div', { className: 'row' }, btn(`לא, להכניס אל "${j.match.name}"`, async () => show(await api('chats/aim', { file: j.file, wa: j.match.wa }))))),
+      el('p', { className: 'hint' }, [`בקובץ ${j.count} הודעות חדשות${j.media ? `, מהן ${j.media} עם קובץ` : ''}, מ-${day(j.from)} עד ${day(j.to)}.`, j.known && `${j.known} הודעות כבר נמצאות במרחב ולא ייכנסו שוב.`, j.older && `${j.older} הודעות ישנות יותר לא ייכנסו.`].filter(Boolean).join(' ')),
+      el('div', { className: 'row' }, el('label', { className: 'grow', htmlFor: 'pickFrom' }, el('b', {}, 'מתאריך'), from), el('label', { className: 'grow', htmlFor: 'pickTo' }, el('b', {}, 'עד תאריך'), to)),
+      el('p', {}, el('b', {}, 'מה להכניס')), el('label', { className: 'tick' }, text, 'הודעות כתובות'), el('label', { className: 'tick' }, files, 'קבצים: תמונות, סרטונים, הקלטות ומסמכים'),
+      el('p', {}, el('b', {}, 'של מי'), j.authors.length > 3 && el('span', { className: 'hint' }, el('button', { className: 'btn small', type: 'button', onclick: () => all(true) }, 'כולם'), ' ', el('button', { className: 'btn small', type: 'button', onclick: () => all(false) }, 'אף אחד'))),
+      el('div', { className: 'people' }, j.authors.map((a, i) => el('label', { className: 'tick' }, who[i], `${a} (${per[i]})`))),
+      el('p', {}, total),
+      el('div', { className: 'row' }, go, btn(j.other ? 'לא, לבטל' : 'ביטול', () => close({ go: false, file: j.file })))));
+    count(); go.focus();
+  };
+  document.addEventListener('keydown', esc); document.body.append(veil); show(first);
+});
 const link = (href, text) => el('a', { href, target: '_blank', rel: 'noopener' }, text);
 const when = (ms) => (ms ? new Date(ms).toLocaleString('he-IL', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 const day = (ms) => new Date(ms).toLocaleDateString('he-IL');
@@ -113,10 +141,10 @@ async function chats() {
     file.onchange = async () => {
       const f = file.files[0], c = chat(); if (!f || !c) return; b.disabled = true; b.textContent = 'קורא את הקובץ…';
       try {
-        let r; try { r = await fetch(`/api/chats/export?wa=${encodeURIComponent(c.wa)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: f }); } catch { throw new Error('הקובץ לא עלה. צריך לנסות שוב'); }
+        let r; try { r = await fetch(`/api/chats/export?wa=${encodeURIComponent(c.wa)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'x-export-name': encodeURIComponent(f.name) }, body: f }); } catch { throw new Error('הקובץ לא עלה. צריך לנסות שוב'); }
         const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'הקובץ לא עלה');
-        const go = j.count && confirm([`להעביר למרחב "${j.name}" ${j.count} הודעות${j.media ? `, מהן ${j.media} עם קובץ` : ''}?`, `מ-${day(j.from)} עד ${day(j.to)}`, `כותבים: ${j.authors.join(', ')}`, j.known && `${j.known} הודעות כבר נמצאות במרחב ולא ייכנסו שוב.`, j.older && `${j.older} הודעות ישנות יותר לא ייכנסו.`].filter(Boolean).join('\n'));
-        const { count } = await api('chats/import', { file: j.file, go: !!go }); toast(go ? `${count} הודעות עוברות עכשיו למרחב` : j.count ? 'הייבוא בוטל' : 'כל ההודעות מהקובץ כבר במרחב');
+        const a = j.count ? await choose(j) : { go: false, file: j.file }, { count } = await api('chats/import', { file: a.file, go: a.go, pick: a.pick });
+        toast(a.go ? `${count} הודעות עוברות עכשיו אל "${a.name}"` : j.count ? 'הייבוא בוטל' : 'כל ההודעות מהקובץ כבר במרחב');
       } catch (e) { toast(e.message, true); } finally { b.disabled = false; b.textContent = label; file.value = ''; }
     };
     return [b, file];

@@ -14,7 +14,7 @@ import { createGoogle } from './google.js';
 import { createGmail } from './gmail.js';
 import { createBridge } from './bridge.js';
 import { createScreen } from './screen.js';
-import { openExported } from './exported.js';
+import { openExported, titleOfExport, sameChat } from './exported.js';
 import { createMail } from './mail.js';
 import { createApp, SHOWN } from './app.js';
 import { cleanName, phoneOf } from './text.js';
@@ -88,14 +88,29 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     const l = db.one('SELECT wa, name FROM links WHERE wa=? AND space IS NOT NULL', id); if (!l) throw new Fail(404, 'לשיחה הזאת עוד אין מרחב');
     const disk = statfsSync(imports), room = Math.min(MAX_EXPORT, disk.bavail * disk.bsize - 1e9); if (Number(req.headers['content-length'] || 0) > room) throw new Fail(413, room < MAX_EXPORT ? 'אין מספיק מקום פנוי לקובץ הזה' : 'הקובץ גדול מ-2GB. אפשר לייצא שוב בלי מדיה');
     const name = `${randomBytes(12).toString('hex')}.export`, path = join(imports, name); offered.set(name, null);
+    let title = ''; try { title = decodeURIComponent(String(req.headers['x-export-name'] || '')).slice(0, 300); } catch { /* a name that cannot be read tells nothing */ }
     try {
       let n = 0; await pipeline(req, async function* (from) { for await (const c of from) { n += c.length; if (n > room) throw new Fail(413, 'הקובץ גדול מדי'); yield c; } }, createWriteStream(path));
-      const all = await openExported(path).catch((e) => { throw new Fail(400, e.message); }); if (!all.length) throw new Fail(400, 'לא נמצאו הודעות בקובץ. צריך קובץ מתוך "ייצוא צ\'אט" בוואטסאפ');
-      const list = bridge.newInExport(l.wa, all), kept = list.slice(-MAX_LINES), drop = setTimeout(() => { offered.delete(name); rmSync(path, { force: true }); }, 1_800_000); drop.unref();
-      offered.set(name, { wa: l.wa, list: kept, drop });
-      return { file: name, name: l.name, count: kept.length, known: all.length - list.length, older: list.length - kept.length, media: kept.filter((m) => m.file).length, from: kept[0]?.at, to: kept.at(-1)?.at, authors: [...new Set(kept.map((m) => m.author))].slice(0, 5) };
-    } catch (e) { offered.delete(name); rmSync(path, { force: true }); throw e; }
+      return await describe(name, l, title);
+    } catch (e) { clearTimeout(offered.get(name)?.drop); offered.delete(name); rmSync(path, { force: true }); throw e; }
   }
+  /** What a file would add to one chat, row by row so the screen can count a choice, and whether it looks like the export of another chat. */
+  async function describe(name, l, title) {
+    const path = join(imports, name), all = await openExported(path).catch((e) => { throw new Fail(400, e.message); }); if (!all.length) throw new Fail(400, 'לא נמצאו הודעות בקובץ. צריך קובץ מתוך "ייצוא צ\'אט" בוואטסאפ');
+    const list = bridge.newInExport(l.wa, all), kept = list.slice(-MAX_LINES), known = all.length - list.length;
+    clearTimeout(offered.get(name)?.drop); const drop = setTimeout(() => { offered.delete(name); rmSync(path, { force: true }); }, 1_800_000); drop.unref();
+    offered.set(name, { wa: l.wa, list: kept, drop, title });
+    // nothing of it is in this chat, and the file carries another name: it is asked about before anything passes
+    const of = titleOfExport(all.entry) || titleOfExport(title) || all.chat || '', other = !!of && !known && !sameChat(of, l.name), match = other ? db.all('SELECT wa, name FROM links WHERE space IS NOT NULL AND wa<>?', l.wa).find((x) => sameChat(of, x.name)) : null;
+    const authors = [...new Set(kept.map((m) => m.author))], place = new Map(authors.map((a, i) => [a, i]));
+    return { file: name, wa: l.wa, name: l.name, count: kept.length, known, older: list.length - kept.length, media: kept.filter((m) => m.file).length, from: kept[0]?.at, to: kept.at(-1)?.at, authors, rows: kept.map((m) => [m.at, place.get(m.author), m.file ? 1 : 0]), ...(other ? { other: of, ...(match ? { match: { wa: match.wa, name: match.name } } : {}) } : {}) };
+  }
+  /** The part of a file the user chose: days, writers, written messages or files. */
+  const picked = (list, p) => {
+    if (!p || typeof p !== 'object') return list;
+    const from = Number(p.from) || 0, to = Number(p.to) || Infinity, who = Array.isArray(p.authors) ? new Set(p.authors.map(String)) : null;
+    return list.filter((m) => m.at >= from && m.at <= to && (!who || who.has(m.author)) && (m.file ? p.files !== false : p.text !== false));
+  };
   /** A file the messages screen is about to send. It waits here until the message itself comes. */
   async function attach(req, q) {
     const chunks = []; let n = 0; for await (const c of req) { n += c.length; if (n > 64 * 1024 * 1024) throw new Fail(413, 'הקובץ גדול מ-64MB'); chunks.push(c); }
@@ -185,7 +200,12 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     'POST chats/import': (b) => bad(async () => {
       const name = String(b.file), o = offered.get(name); if (!o) throw new Error('הקובץ כבר לא כאן. צריך להעלות אותו שוב');
       const path = join(imports, name); clearTimeout(o.drop);
-      try { return { count: b.go ? bridge.fromExport(o.wa, o.list, path) : 0 }; } finally { offered.delete(name); if (!b.go) rmSync(path, { force: true }); }
+      let count = 0; try { count = b.go ? bridge.fromExport(o.wa, picked(o.list, b.pick), path) : 0; return { count }; } finally { offered.delete(name); if (!count) rmSync(path, { force: true }); }
+    }),
+    'POST chats/aim': (b) => bad(async () => { // the same file, for another chat
+      const name = String(b.file), o = offered.get(name); if (!o) throw new Error('הקובץ כבר לא כאן. צריך להעלות אותו שוב');
+      const l = db.one('SELECT wa, name FROM links WHERE wa=? AND space IS NOT NULL', String(b.wa)); if (!l) throw new Error('לשיחה הזאת עוד אין מרחב');
+      return describe(name, l, o.title);
     }),
     'GET groups': () => bad(async () => { const have = new Set(db.all('SELECT wa FROM links WHERE space IS NOT NULL UNION SELECT grp FROM relay').map((r) => r.wa)); return (await wa.groups()).filter((g) => !have.has(g.id)).sort((a, b) => a.name.localeCompare(b.name, 'he')); }),
     'POST chats/open': (b) => bad(async () => {

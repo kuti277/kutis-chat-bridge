@@ -141,3 +141,22 @@ test('a new group by its name from the screen needs a name and the regular phone
     const chats = await (await fetch(`${s.url}/api/chats`)).json(); assert.equal(chats.length, 1); assert.equal(chats[0].name, 'צוות'); assert.ok(chats[0].uri);
   } finally { await s.close(); }
 });
+test('of an export only the chosen days, writers and kinds go in, and a file that carries the name of another chat is asked about and can be turned to that chat', async () => {
+  const s = await boot(), A = '1@g.us', B = '2@g.us', up = (b, wa, name) => fetch(`${s.url}/api/chats/export?wa=${encodeURIComponent(wa)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream', ...(name ? { 'x-export-name': encodeURIComponent(name) } : {}) }, body: b }).then((r) => r.json());
+  const live = (wa, chatName, id) => s.bridge.fromWhatsApp({ ids: [wa], id, fromMe: false, authors: ['9@lid'], author: 'דנה', isGroup: true, chatName, at: Date.now(), raw: { key: { id, remoteJid: wa }, message: { conversation: 'שלום' } } });
+  try {
+    s.db.set('g_client', { id: 'c', secret: 's' }); s.db.set('g_token', 'r'); s.db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'א' });
+    await live(A, 'משפחה', 'L1'); await live(B, 'צוות עבודה 🤖', 'L2'); await s.bridge.idle();
+    const text = '10.3.2026, 09:00 - דנה: ראשונה\n11.3.2026, 09:00 - יוסי: שנייה\n11.3.2026, 09:05 - יוסי: IMG-20260311-WA0001.jpg (קובץ מצורף)\n12.3.2026, 09:00 - רות: שלישית', file = zip([["צ'אט WhatsApp עם צוות עבודה.txt", text], ['IMG-20260311-WA0001.jpg', 'pic']]);
+    let j = await up(file, A); assert.equal(j.other, 'צוות עבודה'); assert.deepEqual(j.match, { wa: B, name: 'צוות עבודה 🤖' }); assert.deepEqual(j.authors, ['דנה', 'יוסי', 'רות']); assert.deepEqual(j.rows.map((r) => r.slice(1)), [[0, 0], [1, 0], [1, 1], [2, 0]]);
+    j = await (await post(`${s.url}/api/chats/aim`, { file: j.file, wa: B })).json(); assert.equal(j.name, 'צוות עבודה 🤖'); assert.equal(j.other, undefined); assert.equal(j.count, 4);
+    const day = (d) => new Date(2026, 2, d).getTime(), before = s.g.messages.length;
+    assert.deepEqual(await (await post(`${s.url}/api/chats/import`, { file: j.file, go: true, pick: { from: day(11), to: day(13), authors: ['יוסי', 'רות'], text: true, files: false } })).json(), { count: 2 }); await s.bridge.idle();
+    const into = s.db.one('SELECT space FROM links WHERE wa=?', B).space; assert.deepEqual(s.g.messages.slice(before).map((m) => [String(m.name).startsWith(`${into}/messages/`), m.text.split('\n').pop()]), [[true, '⏪ 2 הודעות קודמות מוואטסאפ, מהישנה לחדשה'], [true, 'שנייה'], [true, 'שלישית'], [true, '⏩ סוף ההודעות הקודמות']]);
+    j = await up(file, B, 'WhatsApp Chat with Someone Else.zip'); assert.equal(j.other, undefined, 'part of it is already here, so it is this chat'); assert.equal(j.count, 2); assert.equal(j.known, 2);
+    assert.deepEqual(await (await post(`${s.url}/api/chats/import`, { file: j.file, go: true, pick: { authors: [] } })).json(), { count: 0 });
+    const plain = Buffer.from(text); j = await up(plain, A, 'WhatsApp Chat - משפחה (2).txt'); assert.equal(j.other, undefined); await post(`${s.url}/api/chats/import`, { file: j.file, go: false });
+    j = await up(plain, A, 'WhatsApp Chat - Sales.zip'); assert.equal(j.other, 'Sales'); assert.equal(j.match, undefined); await post(`${s.url}/api/chats/import`, { file: j.file, go: false });
+    j = await up(plain, A, 'export.txt'); assert.equal(j.other, undefined, 'a file that says nothing about its chat is not asked about'); await post(`${s.url}/api/chats/import`, { file: j.file, go: false });
+  } finally { await s.close(); }
+});

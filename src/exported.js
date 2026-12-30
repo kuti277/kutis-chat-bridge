@@ -48,7 +48,7 @@ export async function openExported(path) {
     const { size } = await f.stat(); if (size < 20) throw broken();
     if ((await part(f, 0, 4)).readUInt32LE(0) !== 0x04034b50) { if (size > MAX_TEXT) throw broken(); return parseExported((await part(f, 0, size)).toString('utf8')); }
     const files = await entries(f, size), sizes = new Map([...files].map(([n, e]) => [n, e.size])); let best = [];
-    for (const [name, e] of files) if (/\.txt$/i.test(name) && e.size <= MAX_TEXT) { const list = parseExported((await unpack(f, e, MAX_TEXT)).toString('utf8'), sizes); if (list.length > best.length) best = list; } // a text file can also be something that was sent in the chat
+    for (const [name, e] of files) if (/\.txt$/i.test(name) && e.size <= MAX_TEXT) { const list = parseExported((await unpack(f, e, MAX_TEXT)).toString('utf8'), sizes); if (list.length > best.length) best = Object.defineProperty(list, 'entry', { value: name }); } // a text file can also be something that was sent in the chat
     return best;
   } finally { await f.close(); }
 }
@@ -85,7 +85,18 @@ export function parseExported(text, files = new Map()) {
     const at = moment(y, m, d, h, min, sec), key = exportId(at, content.text || content.file?.label), again = seen.get(key) || 0; seen.set(key, again + 1);
     out.push({ id: again ? `${key}-${again}` : key, at, author, ...content });
   }
-  return out;
+  return Object.defineProperty(out, 'chat', { value: system || '' }); // an iPhone writes its first line in the name of the chat; kept beside the list, not as one of its messages
+}
+/** The chat an export was made of, as WhatsApp writes it in the name of the file: "WhatsApp Chat with X", "WhatsApp Chat - X", and the same in Hebrew. */
+export function titleOfExport(name) {
+  const base = bare(String(name || '')).split(/[\\/]/).pop().replace(/\.(zip|txt)$/i, '').replace(/\s*\(\d+\)$/, '').replace(/[\u202f\u00a0_]+/g, ' ');
+  return (/whats\s?app\s+(?:chat\s+)?(?:with|עם|[-–])\s+(.+)$/iu.exec(base)?.[1] || '').trim();
+}
+/** Two names of one chat. A file name loses signs and pictures, and a long one is cut. */
+export function sameChat(a, b) {
+  const plain = (t) => bare(String(t || '')).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ''), x = plain(a), y = plain(b);
+  if (!x || !y) return String(a || '').trim() === String(b || '').trim();
+  return x === y || (Math.min(x.length, y.length) >= 4 && (x.startsWith(y) || y.startsWith(x)));
 }
 /** A message of an export has no id of its own. Its minute and its words are one, so the same file twice adds nothing. */
 export const exportId = (at, text) => `zip-${Math.floor(at / 60_000)}-${createHash('sha1').update(bare(String(text || '')).trim()).digest('hex').slice(0, 12)}`;
