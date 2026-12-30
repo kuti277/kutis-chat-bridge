@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { createServer as createSecure } from 'node:https';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { createWriteStream, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statfsSync } from 'node:fs';
+import { createWriteStream, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -15,6 +15,7 @@ import { createGmail } from './gmail.js';
 import { createBridge } from './bridge.js';
 import { createScreen } from './screen.js';
 import { openExported } from './exported.js';
+import { createMail } from './mail.js';
 import { cleanName, phoneOf } from './text.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -27,7 +28,7 @@ const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivat
 const MAX_EXPORT = 2 * 1024 ** 3, MAX_LINES = 10_000;
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
 
-export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail } = {}) {
+export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail, mailEvery = 20_000 } = {}) {
   const local = LOOPBACK.has(host);
   // a server installed without a password asks the first visitor to choose one; until then it does nothing else
   if (!local && !setup && password.length < 10) throw new Error('בהפעלה בשרת חובה להגדיר ADMIN_PASSWORD באורך 10 תווים לפחות');
@@ -36,7 +37,9 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   let settings = { ...DEFAULTS, ...db.get('settings', {}) };
   const imports = join(data, 'imports'), offered = new Map(); mkdirSync(imports, { recursive: true });
   /** An uploaded export is kept only until its last message has passed. */
-  const tidy = () => { db.cleanup(); for (const f of readdirSync(imports)) if (!offered.has(f) && !db.one("SELECT 1 FROM jobs WHERE done=0 AND dir='hist' AND payload LIKE ?", `%${f}%`)) rmSync(join(imports, f), { force: true }); };
+  const mailFiles = join(data, 'mailfiles'); mkdirSync(mailFiles, { recursive: true }); // what came attached to an answer by mail, until it has passed on
+  const keep = (buf) => { const p = join(mailFiles, randomBytes(12).toString('hex')); writeFileSync(p, buf); return p; };
+  const tidy = () => { db.cleanup(); for (const f of readdirSync(mailFiles)) if (Date.now() - statSync(join(mailFiles, f)).mtimeMs > 3 * 86_400_000) rmSync(join(mailFiles, f), { force: true }); for (const f of readdirSync(imports)) if (!offered.has(f) && !db.one("SELECT 1 FROM jobs WHERE done=0 AND dir='hist' AND payload LIKE ?", `%${f}%`)) rmSync(join(imports, f), { force: true }); };
   tidy(); const timer = setInterval(tidy, 3_600_000); timer.unref();
 
   let bridge;
@@ -46,7 +49,11 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   // two ways into Google Chat: a separate browser signed in to any account, or the official connection of a Workspace account
   const mode = () => db.get('g_mode') || (db.get('g_token') || !window() ? 'official' : 'browser');
   const gc = new Proxy({}, { get: (_, key) => (mode() === 'browser' ? gmail : official)[key] });
-  bridge = createBridge({ db, wa, gc, settings: () => (mode() === 'browser' ? { ...settings, members: [] } : settings) });
+  const mail = createMail({ db });
+  bridge = createBridge({ db, wa, gc, mail, keep, settings: () => (mode() === 'browser' ? { ...settings, members: [] } : settings) });
+  let reading = false;
+  const readMailbox = async () => { if (reading || !mail.configured() || !settings.active) return; reading = true; try { await mail.poll((m) => bridge.fromMail(m)); } finally { reading = false; } };
+  const mailTimer = setInterval(() => { readMailbox().catch((e) => db.log('error', 'מייל', e.message)); }, mailEvery); mailTimer.unref();
 
   /* ---------- access ---------- */
   const tokens = new Map(), tries = new Map();
@@ -87,9 +94,10 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   }
   const bad = async (fn) => { try { return await fn(); } catch (e) { throw e instanceof Fail ? e : new Fail(400, e.message); } };
 
+  const chatRows = () => db.all('SELECT l.wa, l.name, l.is_group, l.on_, l.uri, l.last_at, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM jobs j WHERE j.wa=l.wa AND j.done=0) waiting FROM links l ORDER BY l.last_at DESC LIMIT 500').map((c) => ({ ...c, uri: /^https:\/\//.test(c.uri || '') ? c.uri : '' }));
   const api = {
     'GET state': () => ({
-      wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: window(), screen: !local }, settings, problem: bridge.problem(), password: !!password || setup, local, version: VERSION,
+      wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: window(), screen: !local }, settings, mail: mail.status(), problem: bridge.problem(), password: !!password || setup, local, version: VERSION,
       past: db.one("SELECT COUNT(*) n FROM jobs WHERE done=0 AND dir='hist'").n, pastSaved: db.one('SELECT COUNT(*) n FROM past').n,
       waiting: db.one('SELECT COUNT(*) n FROM jobs WHERE done=0').n, chats: db.one('SELECT COUNT(*) n FROM links WHERE space IS NOT NULL').n,
       today: Object.fromEntries(db.all('SELECT dir, COUNT(*) n FROM jobs WHERE done=1 AND error IS NULL AND at>? GROUP BY dir', new Date().setHours(0, 0, 0, 0)).map((r) => [r.dir, r.n])),
@@ -123,7 +131,12 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     'POST google/start': () => bad(() => ({ url: official.authUrl(`http://127.0.0.1:${port}`) })),
     'POST google/finish': (b) => bad(async () => { let u; try { u = new URL(String(b.url || '').trim()); } catch { throw new Error('צריך להדביק את הכתובת המלאה משורת הכתובת'); } return { email: await official.finish(u.searchParams) }; }),
     'POST google/disconnect': async () => { await gc.disconnect(); return gc.status(); },
-    'GET chats': () => db.all('SELECT l.wa, l.name, l.is_group, l.on_, l.uri, l.last_at, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM jobs j WHERE j.wa=l.wa AND j.done=0) waiting FROM links l ORDER BY l.last_at DESC LIMIT 500').map((c) => ({ ...c, uri: /^https:\/\//.test(c.uri || '') ? c.uri : '' })),
+    'POST mail': (b) => bad(() => mail.save({ ...b, plain: !!b.plain && LOOPBACK.has(String(b.smtpHost)) && LOOPBACK.has(String(b.imapHost)) })),
+    'POST mail/forget': () => { mail.forget(); return {}; },
+    'POST chats/mail': (b) => bad(() => bridge.mailAdd(String(b.wa), b.email, b.name, !!b.history)),
+    'POST chats/mail/remove': (b) => { bridge.mailRemove(String(b.wa), String(b.email)); return {}; },
+    'POST chats/mail/history': (b) => bad(() => { bridge.mailHistory(String(b.wa), String(b.email)); return {}; }),
+    'GET chats': () => { const by = Map.groupBy(db.all('SELECT wa, email, name FROM mailers ORDER BY at, email'), (m) => m.wa); return chatRows().map((c) => ({ ...c, mail: (by.get(c.wa) || []).map(({ email, name }) => ({ email, name })) })); },
     'POST chats/toggle': (b) => { const l = db.one('SELECT wa FROM links WHERE wa=?', String(b.wa)); if (!l) throw new Fail(404, 'השיחה לא נמצאה'); bridge.toggle(l.wa, !!b.on); return {}; },
     'POST chats/reopen': (b) => bad(async () => { if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל'); return bridge.reopen(String(b.wa)); }),
     'POST chats/import': (b) => bad(async () => {
@@ -191,7 +204,8 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   bridge.start();
   return {
     port: server.address().port, db, bridge, gc,
-    async close() { clearInterval(timer); server.closeAllConnections(); await new Promise((r) => { server.close(r); }); await wa.stop(); await gmail.stop(); await bridge.stop(); db.close(); },
+    readMailbox,
+    async close() { clearInterval(timer); clearInterval(mailTimer); await mail.idle(); server.closeAllConnections(); await new Promise((r) => { server.close(r); }); await wa.stop(); await gmail.stop(); await bridge.stop(); db.close(); },
   };
 }
 

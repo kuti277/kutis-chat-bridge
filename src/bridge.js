@@ -1,10 +1,12 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { BufferJSON } from '@whiskeysockets/baileys';
 import { carry, readContent } from './content.js';
 import { forChat, forWhatsApp, MAX_CHAT } from './media.js';
 import { exportId, readExported } from './exported.js';
 import { bold, cleanName, fromChatText, phoneName, snippet, split, splitTags, toChatText } from './text.js';
 import { OWN_ID } from './google.js';
+import { validAddress } from './mail.js';
 
 const sha = (t) => createHash('sha1').update(t).digest('hex');
 const uuid = (t) => { const h = sha(t); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`; };
@@ -18,7 +20,7 @@ const DAY = 86_400_000, GIVE_UP = 3 * DAY, MIN = 60_000;
  * The two-way engine. Every message becomes a stored job first, and jobs of one chat and direction run in order,
  * so nothing is lost or reordered when one side is offline or the program restarts.
  */
-export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900 }) {
+export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900, mail = null, keep = null }) {
   const running = new Map(), locks = new Map(), retry = new Map();
   let filled = false, problem = '', timer = null, ticking = false, lastList = 0, roomsAt = 0, groupNext = 0, cold = 0, hasActivity = false, waNext = 0;
   const link = (id) => db.one('SELECT * FROM links WHERE wa=?', id);
@@ -182,6 +184,14 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       return;
     }
     if (p.copy) { await copyMessage(l, p.copy, p.tries); return; }
+    if (p.mailAll) {
+      const m = db.one('SELECT * FROM mailers WHERE wa=? AND email=?', id, p.mailAll), after = () => { if (p.ask) enqueue('hist', id, `hist|${id}`, p.ask); }; if (!m || !mail?.configured()) return after();
+      const own = (x) => db.one('SELECT wa_id FROM map WHERE chat_name=?', x.name), list = (await gc.list(l.space, new Date(0).toISOString())).filter((x) => !x.deleteTime && !x.privateMessageViewer && !(own(x)?.wa_id === '' && /^(⏪|⏩|✅|⚠️) /.test(fromChatText(x))));
+      db.log('info', 'היסטוריה למייל', `${l.name}, ${m.name}: ${list.length}`);
+      db.tx(() => { for (const x of list) enqueue('hist', id, `mail1|${m.token}|${x.name}`, { mailOne: x, to: m.email }); after(); });
+      return;
+    }
+    if (p.mailOne) { await mailOld(l, p.mailOne, p.to, p.tries); return; }
     await toChat(id, p);
   }
 
@@ -266,14 +276,14 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       db.run('UPDATE links SET name=? WHERE wa=?', p.rename, id); db.log('info', 'שם המרחב שונה', p.rename); return;
     }
     const c = p.content || readContent(p.raw); if (!c) return;
-    const author = (p.fromMe ? settings().myName || wa.myName() || 'אני' : p.author || 'וואטסאפ') + (p.past ? ` · ${date(p.at)}` : '');
+    const who = p.as || (p.fromMe ? settings().myName || wa.myName() || 'אני' : p.author || 'וואטסאפ'), author = who + (p.past ? ` · ${date(p.at)}` : '');
     for (const j of c.mentions || []) { const n = (wa.isMe(j) && gc.status().account?.name) || wa.nameOf([j]); if (n) c.text = c.text.replaceAll(`@${j.split('@')[0]}`, `@${n}`); }
     if (c.revoke || c.edit) {
       const rows = db.all('SELECT * FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, c.revoke || c.edit), first = rows[0];
       // only whoever wrote the message may change its copy
       if (!first || !!first.from_me !== !!p.fromMe || (!p.fromMe && !p.authors.some((a) => JSON.parse(first.author || '[]').includes(a)))) return;
       if (c.revoke) { for (const r of rows) { await gc.remove(r.chat_name, !!r.as_bot).catch((e) => { if (e.status !== 404) throw e; }); db.run('DELETE FROM map WHERE chat_name=?', r.chat_name); } return; }
-      await gc.patch(first.chat_name, split(toChatText({ author, text: `${c.text}\n_(נערך)_` }))[0], !!first.as_bot); return;
+      await gc.patch(first.chat_name, split(toChatText({ author, text: `${c.text}\n_(נערך)_` }))[0], !!first.as_bot); toMail(l, { author: who, text: `✏️ ${c.text}`, skip: p.skipMail }); return;
     }
     if (c.react) {
       const r = db.one('SELECT snippet, author FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, c.react); if (!l.space) return;
@@ -291,7 +301,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (c.media.size > MAX_CHAT) note = `[${c.media.label} גדול מ-200MB ולא הועבר]`;
       else {
         try {
-          const f = await forChat(await (p.file ? readExported(p.file.zip, p.file.name).catch((e) => { throw Object.assign(e, { statusCode: 410 }); }) : wa.download(p.raw)), c.media, p.at);
+          const f = await forChat(await (p.file ? readExported(p.file.zip, p.file.name).catch((e) => { throw Object.assign(e, { statusCode: 410 }); }) : p.disk ? readFile(p.disk).catch((e) => { throw Object.assign(e, { statusCode: 410 }); }) : wa.download(p.raw)), c.media, p.at);
           if (f.note) note = f.note; else file = f;
         } catch (e) {
           if (![403, 404, 410].includes(e.output?.statusCode ?? e.statusCode) && p.tries < 4) throw e;
@@ -308,6 +318,8 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
         db.run('INSERT OR REPLACE INTO map VALUES(?,?,?,?,?,?,?,?,?)', r.name, id, p.id, p.fromMe ? 1 : 0, JSON.stringify(p.authors), snippet(c.text || c.media?.label), r.thread?.name || '', asBot ? 1 : 0, now());
       });
     }
+    // whoever follows the chat by mail gets the same message, once it is in Chat
+    if (!p.past && !c.react) toMail(l, { author: who, text: [c.quote ? `> ${c.quote.author ? `${cleanName(c.quote.author)}: ` : ''}${snippet(c.quote.text) || 'הודעה'}` : '', c.text].filter(Boolean).join('\n'), files: file ? [file] : [], skip: p.skipMail });
   }
 
   /* ---------- Chat -> WhatsApp ---------- */
@@ -398,7 +410,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (f) items.push(await forWhatsApp(f.buf, f.mime, f.name)); else text = [text, unreadable(g.uri)].filter(Boolean).join('\n');
     }
     if (!text && !items.length) { db.log('error', 'הודעה מהצ\'אט לא זוהתה', `${l.name}: סוג הודעה שהגשר עוד לא מכיר`); return; }
-    const mentions = [];
+    const mentions = [], said = text;
     if (l.is_group && text.includes('@')) text = splitTags(text, await wa.members(id).catch(() => [])).map((t) => { if (!t.id) return t.text; if (!mentions.includes(t.id)) mentions.push(t.id); return `@${t.id.split('@')[0]}`; }).join('');
     const q = db.one('SELECT * FROM map WHERE chat_name=?', m.quotedMessageMetadata?.name || '') || (m.threadReply && db.one('SELECT * FROM map WHERE thread=? ORDER BY at LIMIT 1', m.thread?.name || '')) || null;
     let quoted = q?.wa_id && !q.wa_id.startsWith('zip-') ? { key: { remoteJid: id, id: q.wa_id, fromMe: !!q.from_me, ...(l.is_group && !q.from_me ? { participant: JSON.parse(q.author || '[]').at(-1) } : {}) }, message: { conversation: q.snippet || 'הודעה' } } : undefined;
@@ -417,8 +429,70 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       const grp = settings().relay && db.one('SELECT grp FROM relay WHERE wa=?', id)?.grp; // the regular phone sees what was written in Chat too
       if (grp) { const gid = waId(`gc|${grp}|${mid}`), { mentions: _, ...same } = content; await deliver(grp, same, gid).then(() => remember(grp, gid, mid, true, [], content.text ?? content.caption ?? ''), (e) => db.log('error', 'קבוצה לטלפון שלי', e.message)); }
     }
+    toMail(l, { author: name, text: said, files: items.map(asFile) });
   }
   const p2done = new Set();
+
+  /* ---------- people who follow a chat by mail ---------- */
+  const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'video/mp4': 'mp4', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'application/pdf': 'pdf' };
+  const asFile = ({ content: c }) => { const kind = ['image', 'video', 'audio', 'sticker', 'document'].find((k) => c[k]), mime = String(c.mimetype || (kind === 'sticker' ? 'image/webp' : 'application/octet-stream')).split(';')[0]; return { buf: c[kind], mime, name: c.fileName || `${kind}.${EXT[mime] || 'bin'}` }; };
+  const followers = (id) => (mail?.configured() ? db.all('SELECT * FROM mailers WHERE wa=? ORDER BY at, email', id) : []);
+  /** One letter in a follower's thread. Each follower has a thread of their own, so an answer tells who it came from. */
+  function letter(m, { author = '', text = '', files = [], first = false }) {
+    const n = first ? 0 : db.one('UPDATE mailers SET n=n+1 WHERE token=? RETURNING n', m.token).n;
+    return { to: m.email, fromName: author ? `${cleanName(author)} · ${m.subject}` : m.subject, subject: m.subject, text, files, foot: first ? 'קותיס מערכות תקשורת' : '', id: `kcb.${m.token}.${n}`, refs: first ? [] : [`kcb.${m.token}.0`] };
+  }
+  function toMail(l, { author, text = '', files = [], skip = '' }) {
+    if (!text && !files.length) return;
+    for (const m of followers(l.wa)) {
+      if (m.email === skip) continue;
+      const tagged = text.includes('@') && splitTags(text, [{ id: m.email, names: [m.name] }]).some((t) => t.id);
+      mail.post(letter(m, { author, text: tagged ? `🔔 תייגו אותך בהודעה הזאת\n${text}` : text, files }), (e) => db.log('error', 'מייל לא נשלח', `${l.name}, ${m.name}: ${e.message}`));
+    }
+  }
+  /** An answer that came by mail. It is taken only from the follower, and only as an answer inside their own thread: a thread's id is known to nobody else. */
+  function fromMail(m) {
+    if (!active() || m.auto || !m.from) return false;
+    const token = /kcb\.([0-9a-f]{24})\.\d+@/.exec(m.refs.join(' '))?.[1], who = token && db.one('SELECT * FROM mailers WHERE token=?', token);
+    if (!who) { const known = db.one('SELECT name FROM mailers WHERE email=?', m.from); if (known) db.log('error', 'מייל לא הועבר', `${known.name} כתב/ה מחוץ לשרשור. כדי לכתוב לשיחה משיבים למייל שהגיע ממנה`); return false; }
+    if (who.email !== m.from) { db.log('error', 'מייל לא הועבר', `תשובה בשרשור של ${who.name} הגיעה מכתובת אחרת`); return false; }
+    const l = link(who.wa); if (!l?.on_) return false;
+    const files = m.files.filter((f) => f.buf.length && f.buf.length <= 100 * 1024 * 1024).slice(0, 10).map((f) => ({ path: keep(f.buf), mime: f.mime, name: f.name, size: f.buf.length }));
+    if (!m.text && !files.length) return false;
+    const id = sha(m.id || `${m.from}|${m.text}|${now()}`).slice(0, 20);
+    if (enqueue('mail', l.wa, `mail|${id}`, { id, name: who.name, email: who.email, text: m.text, files, at: now() })) run('mail', l.wa);
+    return true;
+  }
+  async function fromMailbox(id, p) {
+    const l = link(id); if (!l?.on_) return;
+    const as = `${p.name} · מייל`, head = bold(as), mid = (n) => waId(`mail|${p.id}|${n}`), items = [];
+    for (const f of p.files || []) { try { items.push(await forWhatsApp(await readFile(f.path), f.mime, f.name)); } catch (e) { db.log('error', 'קובץ ממייל', e.message); } }
+    let text = p.text || ''; const mentions = [];
+    if (l.is_group && text.includes('@')) text = splitTags(text, await wa.members(id).catch(() => [])).map((t) => { if (!t.id) return t.text; if (!mentions.includes(t.id)) mentions.push(t.id); return `@${t.id.split('@')[0]}`; }).join('');
+    const out = [{ text: text ? `${head}\n${text}` : `${items[0]?.solo || 'קובץ'} מאת ${head}`, ...(mentions.length ? { mentions } : {}) }, ...items.map((x) => x.content)];
+    const grp = settings().relay && db.one('SELECT grp FROM relay WHERE wa=?', id)?.grp;
+    for (const [i, content] of out.entries()) {
+      await deliver(id, content, mid(i));
+      if (grp) { const gid = waId(`gc|${grp}|${mid(i)}`), { mentions: _, ...same } = content; await deliver(grp, same, gid).then(() => remember(grp, gid, mid(i), true, [], content.text ?? ''), (e) => db.log('error', 'קבוצה לטלפון שלי', e.message)); }
+    }
+    // the same words in Chat, under the follower's name; from there they reach the other followers too
+    const media = (f) => ({ kind: /^image\//.test(f.mime) ? 'image' : /^video\//.test(f.mime) ? 'video' : /^audio\//.test(f.mime) ? 'audio' : 'document', label: 'קובץ', mime: f.mime, size: f.size, name: f.name });
+    ((p.files || []).length ? p.files : [null]).forEach((f, i) => { const key = mid(f && i ? i + 1 : 0); enqueue('wa2gc', id, `wa|${id}|${key}`, { id: key, fromMe: true, as, authors: [], author: '', at: p.at, content: { text: i ? '' : p.text || '', ...(f ? { media: media(f) } : {}) }, ...(f ? { disk: f.path } : {}), skipMail: p.email }); });
+    run('wa2gc', id);
+  }
+  /** One earlier message of the chat as a letter: who wrote it, when, the words and the files. */
+  async function mailOld(l, x, to, tries) {
+    const m = db.one('SELECT * FROM mailers WHERE wa=? AND email=?', l.wa, to); if (!m || !mail?.configured()) return;
+    let text = fromChatText(x).replace(/[\u2061-\u2064]/g, ''), author = x.sender?.displayName || gc.status().account?.name || '';
+    const bridge = x.clientAssignedMessageId?.startsWith(OWN_ID) || x.sender?.type === 'BOT' || !!db.one("SELECT 1 FROM map WHERE chat_name=? AND author<>'[]'", x.name), [head, ...rest] = text.split('\n');
+    if (bridge && /^\*.+\*$/.test(head)) { author = head.slice(1, -1).replace(/ · \d+\.\d+\.\d{4}.*$/, ''); text = rest.join('\n'); }
+    const files = [];
+    for (const a of x.attachment || []) {
+      try { if (!a.attachmentDataRef) throw Object.assign(new Error('קובץ מדרייב'), { permanent: true }); files.push({ buf: await gc.download(a.attachmentDataRef.resourceName, 20 * 1024 * 1024), mime: a.contentType || 'application/octet-stream', name: a.contentName || 'file' }); } catch (e) { if (!e.permanent && tries < 3) throw e; text += `\n[הקובץ ${a.contentName || ''} לא צורף]`; }
+    }
+    try { await mail.send(letter(m, { author, text: `🕓 ${date(Date.parse(x.createTime))}\n${text}`.trim(), files })); } catch (e) { throw Object.assign(new Error(`מייל: ${e.message}`), { permanent: !!e.permanent }); }
+    if (pause) await new Promise((r) => { setTimeout(r, pause); }); // a mail server slows down whoever sends many letters at once
+  }
   const unreadable = (uri) => (/googleusercontent/.test(uri) ? '[תמונה שלא הצלחתי להעביר]' : uri);
   /** A picture chosen inside Chat. It has no file name and no download button, only an address. */
   async function gif(uri) {
@@ -432,7 +506,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   }
 
   /* ---------- queue ---------- */
-  const up = { wa2gc: () => gc.ready(), hist: () => wa.ready() && gc.ready(), gc2wa: () => wa.ready() && gc.ready(), relay: () => wa.ready(), back: () => wa.ready() };
+  const up = { wa2gc: () => gc.ready(), hist: () => wa.ready() && gc.ready(), gc2wa: () => wa.ready() && gc.ready(), relay: () => wa.ready(), back: () => wa.ready(), mail: () => wa.ready() };
   function run(dir, id) {
     const lane = `${dir}|${id}`; if (running.has(lane)) return running.get(lane);
     const old = [...running.keys()].filter((k) => k.startsWith('hist|')).length;
@@ -444,7 +518,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
         if (!j || j.next_at > now()) return;
         const payload = JSON.parse(j.payload, BufferJSON.reviver); payload.tries = j.tries;
         try {
-          await { wa2gc: toChat, gc2wa: toWhatsApp, hist: toHistory, relay: toRelay, back: toPerson }[dir](id, payload);
+          await { wa2gc: toChat, gc2wa: toWhatsApp, hist: toHistory, relay: toRelay, back: toPerson, mail: fromMailbox }[dir](id, payload);
           db.run('UPDATE jobs SET done=1, payload=NULL, error=NULL WHERE id=?', j.id);
         } catch (e) {
           if (!up[dir]()) return; // went offline in the middle: not the message's fault
@@ -498,7 +572,28 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   }
 
   return {
-    fromWhatsApp, fromGroup, fromHistory, fromExport, newInExport, renamed, tick,
+    fromWhatsApp, fromGroup, fromHistory, fromExport, newInExport, renamed, tick, fromMail,
+    /** A person who gets the chat by mail, and writes to it by answering. The first letter opens their thread. */
+    async mailAdd(id, address, called, history) {
+      const l = link(id); if (!l) throw new Error('השיחה לא נמצאה'); if (!mail?.configured()) throw new Error('קודם מגדירים את תיבת המייל של הגשר');
+      const email = String(address || '').trim().toLowerCase(), name = cleanName(called); if (!validAddress(email)) throw new Error('כתובת המייל לא תקינה'); if (!name) throw new Error('חסר שם');
+      if (email === mail.status().user) throw new Error('זאת הכתובת של הגשר עצמו');
+      if (db.one('SELECT 1 FROM mailers WHERE wa=? AND email=?', id, email)) throw new Error('הכתובת הזאת כבר מצורפת לשיחה');
+      if (db.one('SELECT COUNT(*) n FROM mailers WHERE wa=?', id).n >= 20) throw new Error('אפשר לצרף עד 20 כתובות לשיחה');
+      const m = { email, name, token: randomBytes(12).toString('hex'), subject: l.name };
+      await mail.send(letter(m, { first: true, text: `שלום ${name},\nצירפו אותך לשיחה "${l.name}".\nכל הודעה שנכתבת בה תגיע אליך לכאן, באותו שרשור.\nכדי לכתוב לשיחה משיבים למייל הזה. אפשר לצרף קבצים, ואפשר לתייג מישהו עם @ והשם שלו.` }));
+      db.run('INSERT INTO mailers(wa,email,name,token,subject,n,at) VALUES(?,?,?,?,?,0,?)', id, email, name, m.token, m.subject, now()); db.log('info', 'צירוף למייל', `${l.name}: ${name}`);
+      if (history && l.space) this.mailHistory(id, email);
+      return {};
+    },
+    mailRemove(id, email) { return db.run('DELETE FROM mailers WHERE wa=? AND email=?', id, String(email).toLowerCase()).changes; },
+    /** Everything that is in the chat's space, letter after letter, oldest first. A message that was already sent this way is not sent again. */
+    mailHistory(id, email) {
+      const l = link(id), m = db.one('SELECT * FROM mailers WHERE wa=? AND email=?', id, String(email).toLowerCase()); if (!l || !m) throw new Error('הכתובת לא מצורפת לשיחה');
+      if (!l.space) throw new Error('לשיחה הזאת עוד אין מרחב בצ\'אט, ולכן אין מה לשלוח');
+      const ask = db.one('SELECT payload FROM jobs WHERE done=0 AND key=?', `hist|${id}`); if (ask) db.run('DELETE FROM jobs WHERE key=?', `hist|${id}`); // a phone that does not answer must not hold up the letters; its turn comes after them
+      enqueue('hist', id, `mailall|${m.token}|${now()}`, { mailAll: m.email, ...(ask ? { ask: JSON.parse(ask.payload) } : {}) }); run('hist', id);
+    },
     start() { timer = setInterval(() => tick(), 3000); },
     stop() { clearInterval(timer); return Promise.allSettled([...running.values()]); },
     async idle() { while (running.size) await Promise.allSettled([...running.values()]); },

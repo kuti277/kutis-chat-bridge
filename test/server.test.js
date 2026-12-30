@@ -107,3 +107,26 @@ test('an export is described first, passes only after a yes, skips what is alrea
   } finally { await s.close(); }
   const again = await boot({ data: dir }); try { assert.equal(left(), 0); } finally { await again.close(); }
 });
+test('mail from the screen: the box is checked before it is saved, its password never comes back, and people are joined to a chat', async () => {
+  const { fakeMail } = await import('./fakes.js'); const { readMail } = await import('../src/mail.js');
+  const dir = data(), s = await boot({ data: dir, mailEvery: 3_600_000 }), m = await fakeMail(), G = '1@g.us', json = async (r) => ({ status: r.status, ...(await r.json()) });
+  try {
+    s.db.set('g_client', { id: 'c', secret: 's' }); s.db.set('g_token', 'r'); s.db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'א' });
+    await s.bridge.fromWhatsApp({ ids: [G], id: 'LIVE', fromMe: false, authors: ['9@lid'], author: 'דנה', isGroup: true, chatName: 'משפחה', at: Date.now(), raw: { key: { id: 'LIVE', remoteJid: G }, message: { conversation: 'שלום' } } }); await s.bridge.idle();
+    assert.equal((await json(await fetch(`${s.url}/api/state`))).mail, null);
+    assert.match((await json(await post(`${s.url}/api/chats/mail`, { wa: G, email: 'guest@example.test', name: 'משה' }))).error, /קודם מגדירים/);
+    const wrong = await json(await post(`${s.url}/api/mail`, { ...m.settings, pass: 'nope' })); assert.equal(wrong.status, 400); assert.match(wrong.error, /סיסמת אפליקציה/);
+    assert.equal((await json(await post(`${s.url}/api/mail`, { ...m.settings, smtpHost: 'mail.example.test', imapHost: 'mail.example.test;rm' }))).status, 400, 'an open connection is only for a server on this computer, and a server name is only a name');
+    const saved = await json(await post(`${s.url}/api/mail`, m.settings)); assert.equal(saved.status, 200); assert.equal(saved.user, m.user);
+    const state = await (await fetch(`${s.url}/api/state`)).text(); assert.doesNotMatch(state, /app-pass-1/); assert.equal(JSON.parse(state).mail.user, m.user);
+    assert.equal((await json(await post(`${s.url}/api/chats/mail`, { wa: G, email: 'bad address', name: 'משה' }))).status, 400);
+    assert.equal((await post(`${s.url}/api/chats/mail`, { wa: G, email: 'guest@example.test', name: 'משה', history: true })).status, 200); await s.bridge.idle();
+    assert.deepEqual((await (await fetch(`${s.url}/api/chats`)).json())[0].mail, [{ email: 'guest@example.test', name: 'משה' }]);
+    const letters = m.sent.map((x) => readMail(x.raw)); assert.equal(letters.length, 2); assert.match(letters[1].text, /\nשלום$/);
+    m.arrive(`From: guest@example.test\nIn-Reply-To: <${letters[0].id}>\nContent-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain; charset=utf-8\n\nתשובה מהמייל\n--b\nContent-Type: image/png; name="p.png"\nContent-Disposition: attachment; filename="p.png"\nContent-Transfer-Encoding: base64\n\n${Buffer.from('png-bytes').toString('base64')}\n--b--\n`);
+    await s.readMailbox(); await s.bridge.idle(); assert.equal(s.g.messages.at(-1).text, '*משה · מייל*\nתשובה מהמייל'); assert.equal(readdirSync(join(dir, 'mailfiles')).length, 1);
+    assert.equal((await post(`${s.url}/api/chats/mail/history`, { wa: G, email: 'nobody@example.test' })).status, 400);
+    assert.equal((await post(`${s.url}/api/chats/mail/remove`, { wa: G, email: 'guest@example.test' })).status, 200); assert.deepEqual((await (await fetch(`${s.url}/api/chats`)).json())[0].mail, []);
+    assert.equal((await post(`${s.url}/api/mail/forget`, {})).status, 200); assert.equal((await json(await fetch(`${s.url}/api/state`))).mail, null);
+  } finally { await s.close(); await m.close(); }
+});

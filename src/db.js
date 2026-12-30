@@ -18,6 +18,7 @@ export function openDb(file) {
     CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY, name TEXT NOT NULL, saved INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS members(space TEXT, id TEXT, name TEXT, email TEXT, PRIMARY KEY(space, id));
     CREATE TABLE IF NOT EXISTS relay(wa TEXT PRIMARY KEY, grp TEXT UNIQUE, at INTEGER);
+    CREATE TABLE IF NOT EXISTS mailers(wa TEXT, email TEXT, name TEXT, token TEXT UNIQUE, subject TEXT, n INTEGER DEFAULT 0, at INTEGER, PRIMARY KEY(wa, email)); -- people who follow a chat by mail
     CREATE TABLE IF NOT EXISTS rmap(grp TEXT, id TEXT, wa_id TEXT, from_me INTEGER, author TEXT, snippet TEXT, at INTEGER, own INTEGER, PRIMARY KEY(grp, id));
     CREATE INDEX IF NOT EXISTS rmap_wa ON rmap(grp, wa_id);
     CREATE TABLE IF NOT EXISTS past(jid TEXT, id TEXT, at INTEGER, raw TEXT, PRIMARY KEY(jid, id)); -- what the phone sends once, right after linking

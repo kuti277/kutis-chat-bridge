@@ -87,3 +87,43 @@ export function zip(files) {
   }
   const t = Buffer.concat(table), e = Buffer.alloc(22); e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(files.length, 10); e.writeUInt32LE(t.length, 12); e.writeUInt32LE(at, 16); return Buffer.concat([...parts, t, e]);
 }
+
+/** A mail server in one process: letters that are sent land in `sent`, and `arrive(raw)` puts one in the inbox. Plain connections, so no certificate is needed. */
+export async function fakeMail({ user = 'bridge@example.test', pass = 'app-pass-1' } = {}) {
+  const { createServer } = await import('node:net');
+  const m = { user, pass, sent: [], inbox: [], seen: new Set(), logins: 0, uid: 0, busy: 0 };
+  m.arrive = (raw) => { m.inbox.push({ uid: ++m.uid, raw: Buffer.isBuffer(raw) ? raw : Buffer.from(raw.replace(/\r?\n/g, '\r\n')) }); return m.uid; };
+  const lines = (sock, on) => { let buf = Buffer.alloc(0), raw = null; sock.on('data', (d) => { buf = Buffer.concat([buf, d]); for (;;) { if (raw) { const end = buf.indexOf('\r\n.\r\n'); if (end < 0) return; const data = buf.toString('latin1', 0, end).replace(/^\.\./gm, '.'); buf = buf.subarray(end + 5); const done = raw; raw = null; done(data); continue; } const i = buf.indexOf('\r\n'); if (i < 0) return; const l = buf.toString('utf8', 0, i); buf = buf.subarray(i + 2); on(l, (cb) => { raw = cb; }); } }); sock.on('error', () => {}); };
+  const smtp = createServer((sock) => {
+    let ok = false, to = ''; sock.write('220 hello\r\n');
+    lines(sock, (l, body) => {
+      if (/^EHLO/i.test(l)) sock.write('250-fake\r\n250 AUTH PLAIN\r\n');
+      else if (/^AUTH PLAIN /i.test(l)) { const [, u, p] = Buffer.from(l.slice(11), 'base64').toString().split('\0'); ok = u === m.user && p === m.pass; sock.write(ok ? '235 ok\r\n' : '535 5.7.8 Username and Password not accepted\r\n'); }
+      else if (!ok) sock.write('530 login first\r\n');
+      else if (/^MAIL FROM:/i.test(l)) sock.write(m.busy-- > 0 ? '451 try later\r\n' : '250 ok\r\n');
+      else if (/^RCPT TO:<(.+)>$/i.test(l)) { to = /<(.+)>/.exec(l)[1]; sock.write(/@nobody\./.test(to) ? '550 no such user\r\n' : '250 ok\r\n'); }
+      else if (/^DATA$/i.test(l)) { sock.write('354 go\r\n'); body((data) => { m.sent.push({ to, raw: Buffer.from(data, 'latin1') }); sock.write('250 queued\r\n'); }); }
+      else if (/^QUIT$/i.test(l)) sock.end('221 bye\r\n');
+      else sock.write('500 what\r\n');
+    });
+  });
+  const imap = createServer((sock) => {
+    let ok = false; sock.write('* OK ready\r\n');
+    lines(sock, (l) => {
+      const [tag, ...rest] = l.split(' '), c = rest.join(' '); let x;
+      if ((x = /^LOGIN "(.*)" "(.*)"$/i.exec(c))) { ok = x[1] === m.user && x[2] === m.pass; m.logins++; sock.write(ok ? `${tag} OK in\r\n` : `${tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n`); }
+      else if (/^LOGOUT$/i.test(c)) sock.end(`* BYE\r\n${tag} OK\r\n`);
+      else if (!ok) sock.write(`${tag} NO login first\r\n`);
+      else if (/^SELECT INBOX$/i.test(c)) sock.write(`* ${m.inbox.length} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT ${m.uid + 1}] next\r\n${tag} OK [READ-WRITE] done\r\n`);
+      else if ((x = /^UID SEARCH UID (\d+):\*$/i.exec(c))) { const from = Number(x[1]), hit = m.inbox.filter((i) => i.uid >= from).map((i) => i.uid), last = m.inbox.at(-1)?.uid; sock.write(`* SEARCH${[...(hit.length || !last ? hit : [last])].map((u) => ` ${u}`).join('')}\r\n${tag} OK\r\n`); } // like a real server, the last letter always matches n:*
+      else if ((x = /^UID FETCH (\d+) \(RFC822\.SIZE\)$/i.exec(c))) { const i = m.inbox.find((y) => y.uid === Number(x[1])); sock.write(`${i ? `* 1 FETCH (UID ${i.uid} RFC822.SIZE ${i.raw.length})\r\n` : ''}${tag} OK\r\n`); }
+      else if ((x = /^UID FETCH (\d+) \(BODY\.PEEK\[\]\)$/i.exec(c))) { const i = m.inbox.find((y) => y.uid === Number(x[1])); if (i) { sock.write(`* 1 FETCH (UID ${i.uid} BODY[] {${i.raw.length}}\r\n`); for (let o = 0; o < i.raw.length; o += 7000) sock.write(i.raw.subarray(o, o + 7000)); sock.write(')\r\n'); } sock.write(`${tag} OK\r\n`); }
+      else if ((x = /^UID STORE (\d+) \+FLAGS \(\\Seen\)$/i.exec(c))) { m.seen.add(Number(x[1])); sock.write(`${tag} OK\r\n`); }
+      else sock.write(`${tag} BAD what\r\n`);
+    });
+  });
+  await Promise.all([smtp, imap].map((s) => new Promise((ok) => { s.listen(0, '127.0.0.1', ok); })));
+  m.settings = { user, pass, name: 'הגשר', smtpHost: '127.0.0.1', smtpPort: smtp.address().port, imapHost: '127.0.0.1', imapPort: imap.address().port, plain: true };
+  m.close = () => Promise.all([smtp, imap].map((s) => new Promise((ok) => { s.close(ok); })));
+  return m;
+}

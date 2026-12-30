@@ -86,8 +86,22 @@ function home() {
 }
 
 /* ---------- chats ---------- */
+const mailOpen = new Set();
 async function chats() {
-  const list = await api('chats'), box = el('section', { className: 'card list' });
+  let list = await api('chats'); const box = el('section', { className: 'card list' });
+  /** The people who follow one chat by mail: who they are, adding one, sending what was written before. */
+  const byMail = (c) => {
+    const again = async () => { list = await api('chats'); fill(); };
+    if (!state.mail) return el('div', { className: 'sub' }, el('p', {}, 'כדי לצרף אנשים במייל, קודם מגדירים את תיבת המייל של הגשר.'), btn('להגדרות', () => { view = 'settings'; drawn = ''; chrome(); draw(); }, 'small'));
+    const name = el('input', { placeholder: 'שם', 'aria-label': `שם של מי שמצטרף אל ${c.name}` }), mail = el('input', { type: 'email', dir: 'ltr', placeholder: 'name@example.com', 'aria-label': `כתובת מייל לצירוף אל ${c.name}` }), old = el('input', { type: 'checkbox', id: `old-${c.wa}` });
+    return el('div', { className: 'sub' },
+      el('p', { className: 'hint' }, 'מי שמצורף מקבל במייל כל הודעה של השיחה, בשרשור אחד. כשהוא משיב למייל, התשובה נכתבת בוואטסאפ ובצ\'אט עם השם שלו.'),
+      ...c.mail.map((m) => el('div', { className: 'who' }, el('div', {}, el('b', {}, m.name), el('span', { className: 'hint', dir: 'ltr' }, m.email)),
+        c.open && btn('שליחת ההודעות הקודמות', async () => { if (!confirm(`לשלוח אל ${m.name} את כל ההודעות שכבר נמצאות בשיחה "${c.name}", מייל אחרי מייל?\nמה שכבר נשלח כך לא יישלח שוב.`)) return; await api('chats/mail/history', { wa: c.wa, email: m.email }); toast('ההודעות הקודמות נשלחות עכשיו, לפי הסדר'); }, 'small'),
+        btn('הסרה', async () => { if (!confirm(`להפסיק לשלוח אל ${m.name} את ההודעות של "${c.name}"?`)) return; await api('chats/mail/remove', { wa: c.wa, email: m.email }); await again(); }, 'small'))),
+      el('div', { className: 'row' }, el('div', { className: 'grow' }, name), el('div', { className: 'grow' }, mail), btn('צירוף', async () => { await api('chats/mail', { wa: c.wa, name: name.value, email: mail.value, history: old.checked }); toast(old.checked ? 'צורף. ההודעות הקודמות נשלחות אליו עכשיו' : 'צורף, ונשלח אליו מייל פתיחה'); await again(); }, 'primary')),
+      c.open && el('label', { className: 'check', htmlFor: old.id }, old, ' לשלוח לו גם את ההודעות שכבר נכתבו, אחת אחרי השנייה'));
+  };
   const phone = el('input', { dir: 'ltr', type: 'tel', placeholder: '050-0000000', 'aria-label': 'מספר טלפון' }), name = el('input', { placeholder: 'שם (לא חובה)', 'aria-label': 'שם' }), groups = el('select', { 'aria-label': 'קבוצה' }, el('option', { value: '' }, 'בחירת קבוצה'));
   const opened = async (b) => { const r = b.reopen ? await api('chats/reopen', { wa: b.reopen }) : await api('chats/open', b); toast(`נפתח מרחב: ${r.name}`); drawn = ''; draw(); };
   const search = el('input', { type: 'search', placeholder: 'חיפוש שיחה', 'aria-label': 'חיפוש שיחה', oninput: () => fill() });
@@ -107,12 +121,13 @@ async function chats() {
   };
   const fill = () => {
     const shown = list.filter((c) => c.name.includes(search.value.trim()));
-    box.replaceChildren(...(shown.length ? shown.map((c) => el('div', { className: 'item' },
+    box.replaceChildren(...(shown.length ? shown.flatMap((c) => [el('div', { className: `item${mailOpen.has(c.wa) ? ' open' : ''}` },
       el('div', {}, el('b', {}, c.name), el('span', { className: 'hint' }, [c.is_group ? 'קבוצה' : 'שיחה פרטית', when(c.last_at), c.waiting && `${c.waiting} ממתינות`].filter(Boolean).join(' · '))),
       c.uri && el('a', { className: 'btn small', href: c.uri, target: '_blank', rel: 'noopener' }, "פתיחה בצ'אט"),
       c.uri && btn('מרחב חדש', async () => { if (confirm(`לפתוח מרחב חדש לשיחה "${c.name}"?\nההודעות יועתקו אליו. המרחב הנוכחי יישאר בצ'אט, אבל לא יהיה מחובר יותר.`)) await opened({ reopen: c.wa }); }, 'small'),
       ...(c.uri ? bring(c) : []),
-      flip(!!c.on_, `סנכרון ${c.name}`, (on) => api('chats/toggle', { wa: c.wa, on })))) : [el('p', { className: 'empty' }, list.length ? 'אין שיחה בשם הזה' : 'עוד אין שיחות. הן מופיעות כאן כשמגיעה הודעה חדשה.')]));
+      el('button', { className: 'btn small', type: 'button', 'aria-expanded': String(mailOpen.has(c.wa)), onclick: () => { if (!mailOpen.delete(c.wa)) mailOpen.add(c.wa); fill(); } }, c.mail.length ? `מייל (${c.mail.length})` : 'מייל'),
+      flip(!!c.on_, `סנכרון ${c.name}`, (on) => api('chats/toggle', { wa: c.wa, on }))), ...(mailOpen.has(c.wa) ? [byMail(c)] : [])]) : [el('p', { className: 'empty' }, list.length ? 'אין שיחה בשם הזה' : 'עוד אין שיחות. הן מופיעות כאן כשמגיעה הודעה חדשה.')]));
   };
   fill();
   if (state.wa.state === 'open') api('groups').then((g) => { if (g.length) return groups.append(...g.map((x) => el('option', { value: x.id }, `${x.name} (${x.size})`))); groups.firstChild.textContent = 'אין עוד קבוצות: כל הקבוצות של המספר כבר פתוחות'; groups.disabled = true; return undefined; }).catch((e) => toast(e.message, true));
@@ -145,11 +160,28 @@ function settings() {
       line('relay', 'לפתוח קבוצות', 'קבוצה נפתחת כשמגיעה הודעה חדשה, לכל היותר אחת בדקה ו-30 ביום'), line('relayGroups', 'גם לקבוצות', 'לפתוח כך גם לקבוצות שהמספר של הגשר חבר בהן'),
       line('chatGroups', "קבוצה למרחב שאני פותח בצ'אט", "פותחים מרחב חדש בגוגל צ'אט וכותבים בו, ונפתחת לו קבוצה בוואטסאפ באותו שם. פועל אחרי ששומרים את המספר הרגיל"),
       el('p', { className: 'hint' }, 'לפני שמדליקים, שומרים בטלפון הרגיל את המספר של הגשר באנשי הקשר. אחרת וואטסאפ עלולה לא לצרף אותך, ואז יישלח אליך קישור הצטרפות. פתיחה של הרבה קבוצות מעלה את הסיכוי שהמספר של הגשר ייחסם. כל מי שתצרף לקבוצה כזאת יוכל לענות בשם המספר.')),
-    el('section', { className: 'card' }, el('h2', {}, 'תיוג אנשים'), el('p', {}, "כותבים @ ואחריו את השם כפי שהוא מופיע בשיחה, למשל ‎@דנה כהן. אפשר גם שם פרטי, אם יש רק אחד כזה."), el('ul', {}, el('li', {}, "מהצ'אט: מתייג משתתף בקבוצת הוואטסאפ, גם לפי מספר טלפון."), el('li', {}, "מוואטסאפ: מתייג בצ'אט מי שכבר כתב באותו מרחב."))),
+    mailbox(),
+    el('section', { className: 'card' }, el('h2', {}, 'תיוג אנשים'), el('p', {}, "כותבים @ ואחריו את השם כפי שהוא מופיע בשיחה, למשל ‎@דנה כהן. אפשר גם שם פרטי, אם יש רק אחד כזה."), el('ul', {}, el('li', {}, "מהצ'אט: מתייג משתתף בקבוצת הוואטסאפ, גם לפי מספר טלפון."), el('li', {}, "מוואטסאפ: מתייג בצ'אט מי שכבר כתב באותו מרחב."), el('li', {}, 'ממייל: תשובה עם @ ושם מתייגת בוואטסאפ ובצ\'אט באותה דרך.'), el('li', {}, 'מי שמצורף במייל ומתייגים אותו בשם שנרשם לו, מקבל את ההודעה עם סימון שתייגו אותו.'))),
     !mine && el('section', { className: 'card' }, el('div', { className: 'cardhead' }, el('h2', {}, 'התראות לחשבון המחובר עצמו'), g.robot && el('span', { className: 'tag ok' }, 'פעיל')),
       el('p', {}, "גוגל לא מתריעה על הודעות שהחשבון שלך שולח, והגשר כותב בשמו. מי שמקבל את ההודעות בחשבון אחר יקבל התראות כרגיל. כדי לקבל התראות גם בחשבון המחובר, מעלים מפתח JSON של Service account מאותו פרויקט, וההודעות יגיעו מהאפליקציה."),
       el('p', { className: 'hint' }, 'חל על מרחבים חדשים שאין בהם משתתפים מחוץ לארגון.'),
       el('div', { className: 'row' }, robot, btn('העלאת מפתח', async () => { await api('google/robot', { text: await pickFile(robot) }); toast('המפתח נשמר'); await refresh(true); }), g.robot && btn('הסרה', async () => { await api('google/robot', { text: '' }); await refresh(true); })))];
+}
+/** The mailbox the bridge writes from and reads answers in. The password goes straight from this form to the bridge and is never shown again. */
+function mailbox() {
+  const m = state.mail, v = (k, d) => (m ? m[k] : d);
+  const user = el('input', { type: 'email', dir: 'ltr', id: 'mb-user', value: v('user', ''), autocomplete: 'off', placeholder: 'bridge@example.com' }), pass = el('input', { type: 'password', dir: 'ltr', id: 'mb-pass', autocomplete: 'new-password', placeholder: m ? 'ריק: הסיסמה השמורה נשארת' : '' }), name = el('input', { id: 'mb-name', value: v('name', '') });
+  const sh = el('input', { dir: 'ltr', id: 'mb-sh', value: v('smtpHost', 'smtp.gmail.com') }), sp = el('input', { dir: 'ltr', id: 'mb-sp', inputMode: 'numeric', value: v('smtpPort', 465) }), ih = el('input', { dir: 'ltr', id: 'mb-ih', value: v('imapHost', 'imap.gmail.com') }), ip = el('input', { dir: 'ltr', id: 'mb-ip', inputMode: 'numeric', value: v('imapPort', 993) });
+  const field = (input, title, hint) => el('label', { className: 'field', htmlFor: input.id }, el('b', {}, title), hint && el('span', { className: 'hint' }, hint), input);
+  return el('section', { className: 'card' }, el('div', { className: 'cardhead' }, el('h2', {}, 'מייל: תיבת הדואר של הגשר'), m && el('span', { className: `tag ${m.problem ? 'bad' : 'ok'}` }, m.problem ? 'יש בעיה' : 'מחובר')),
+    el('p', {}, 'מהתיבה הזאת הגשר שולח את ההודעות למי שצירפת לשיחה במייל, ואליה מגיעות התשובות שלהם. את האנשים עצמם מצרפים במסך "שיחות", בכפתור "מייל" שליד כל שיחה.'),
+    m?.problem && el('p', { className: 'warn' }, m.problem),
+    field(user, 'כתובת המייל'), field(pass, 'סיסמת אפליקציה', 'בגוגל זו לא הסיסמה הרגילה: בחשבון גוגל, תחת אבטחה, מדליקים אימות דו־שלבי ואז יוצרים "סיסמה לאפליקציה" (16 אותיות).'), field(name, 'השם שיופיע לשולח', 'ריק: שם השיחה'),
+    el('p', { className: 'hint' }, link('https://myaccount.google.com/apppasswords', 'יצירת סיסמה לאפליקציה בגוגל'), ' · בתיבת Gmail צריך גם ש-IMAP יהיה מופעל (הגדרות, העברה ו-POP/IMAP).'),
+    el('details', {}, el('summary', {}, 'תיבה שאינה של גוגל'), el('div', { className: 'pair' }, field(sh, 'שרת שליחה (SMTP)'), field(sp, 'פורט'), field(ih, 'שרת קריאה (IMAP)'), field(ip, 'פורט'))),
+    el('div', { className: 'row' }, btn('בדיקה ושמירה', async () => { await api('mail', { user: user.value, pass: pass.value, name: name.value, smtpHost: sh.value, smtpPort: sp.value, imapHost: ih.value, imapPort: ip.value }); toast('התיבה מחוברת'); await refresh(true); }, 'primary'),
+      m && btn('ניתוק התיבה', async () => { if (!confirm('לנתק את תיבת המייל? מי שמצורף במייל יפסיק לקבל הודעות עד שתחובר תיבה.')) return; await api('mail/forget', {}); await refresh(true); })),
+    el('p', { className: 'hint' }, 'גוגל מגבילה את מספר המיילים ביום (כ-500 בחשבון רגיל, כ-2,000 בחשבון ארגוני). בקבוצה פעילה עם הרבה מצורפים אפשר להגיע לזה.'));
 }
 async function log() {
   const l = await api('log');
