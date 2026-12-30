@@ -105,17 +105,18 @@ async function chats() {
   const phone = el('input', { dir: 'ltr', type: 'tel', placeholder: '050-0000000', 'aria-label': 'מספר טלפון' }), name = el('input', { placeholder: 'שם (לא חובה)', 'aria-label': 'שם' }), groups = el('select', { 'aria-label': 'קבוצה' }, el('option', { value: '' }, 'בחירת קבוצה'));
   const opened = async (b) => { const r = b.reopen ? await api('chats/reopen', { wa: b.reopen }) : await api('chats/open', b); toast(`נפתח מרחב: ${r.name}`); drawn = ''; draw(); };
   const search = el('input', { type: 'search', placeholder: 'חיפוש שיחה', 'aria-label': 'חיפוש שיחה', oninput: () => fill() });
-  const bring = (c) => {
-    const file = el('input', { type: 'file', accept: '.zip,.txt', hidden: true, 'aria-label': `קובץ ייצוא של ${c.name}` });
-    const b = btn('ייבוא מקובץ', () => file.click(), 'small');
+  const target = el('select', { 'aria-label': 'השיחה שאליה מייבאים' }, el('option', { value: '' }, 'בחירת שיחה או קבוצה'), ...list.filter((c) => c.uri).map((c) => el('option', { value: c.wa }, `${c.name} (${c.is_group ? 'קבוצה' : 'שיחה פרטית'})`)));
+  const bring = (c, kind = 'small', label = 'ייבוא מקובץ') => { // c: a chat, or a function that gives the chat that is chosen now
+    const chat = () => (typeof c === 'function' ? c() : c), file = el('input', { type: 'file', accept: '.zip,.txt', hidden: true, 'aria-label': 'קובץ ייצוא של השיחה' });
+    const b = btn(label, () => { if (!chat()) throw new Error('קודם בוחרים שיחה או קבוצה'); file.click(); }, kind);
     file.onchange = async () => {
-      const f = file.files[0]; if (!f) return; b.disabled = true; b.textContent = 'קורא את הקובץ…';
+      const f = file.files[0], c = chat(); if (!f || !c) return; b.disabled = true; b.textContent = 'קורא את הקובץ…';
       try {
         let r; try { r = await fetch(`/api/chats/export?wa=${encodeURIComponent(c.wa)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: f }); } catch { throw new Error('הקובץ לא עלה. צריך לנסות שוב'); }
         const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'הקובץ לא עלה');
         const go = j.count && confirm([`להעביר למרחב "${j.name}" ${j.count} הודעות${j.media ? `, מהן ${j.media} עם קובץ` : ''}?`, `מ-${day(j.from)} עד ${day(j.to)}`, `כותבים: ${j.authors.join(', ')}`, j.known && `${j.known} הודעות כבר נמצאות במרחב ולא ייכנסו שוב.`, j.older && `${j.older} הודעות ישנות יותר לא ייכנסו.`].filter(Boolean).join('\n'));
         const { count } = await api('chats/import', { file: j.file, go: !!go }); toast(go ? `${count} הודעות עוברות עכשיו למרחב` : j.count ? 'הייבוא בוטל' : 'כל ההודעות מהקובץ כבר במרחב');
-      } catch (e) { toast(e.message, true); } finally { b.disabled = false; b.textContent = 'ייבוא מקובץ'; file.value = ''; }
+      } catch (e) { toast(e.message, true); } finally { b.disabled = false; b.textContent = label; file.value = ''; }
     };
     return [b, file];
   };
@@ -137,8 +138,10 @@ async function chats() {
       el('div', { className: 'row' }, el('div', { className: 'grow' }, groups), btn('פתיחה', () => { if (!groups.value) throw new Error('צריך לבחור קבוצה'); return opened({ group: groups.value }); }, 'primary')),
       el('p', { className: 'hint' }, "למרחב שנפתח מגרסה 1.6.0 אפשר לצרף גם אנשים מחוץ לארגון, כמו כתובות gmail. לשיחה ותיקה לוחצים \"מרחב חדש\"."),
       el('p', { className: 'hint' }, "קבוצה חדשה שמצרפים אליה את המספר בוואטסאפ נפתחת לבד. אפשר גם לפתוח בגוגל צ'אט מרחב חדש ששמו מספר טלפון ולכתוב בו, וההודעה תישלח למספר הזה.")),
-    el('section', { className: 'card' }, el('h2', {}, 'הודעות ישנות של קבוצה'), el('p', {}, 'מספר שצורף לקבוצה לא מקבל את מה שנכתב בה קודם. מביאים את זה מטלפון של מי שכבר היה חבר בה:'),
-      el('ol', {}, el('li', {}, 'פותחים בו את הקבוצה, ובתפריט בוחרים "ייצוא צ\'אט" ואז "כולל מדיה".'), el('li', {}, 'שומרים את הקובץ, או שולחים אותו במייל למחשב.'), el('li', {}, 'כאן, ליד שם הקבוצה, לוחצים "ייבוא מקובץ" ובוחרים אותו.'))),
+    el('section', { className: 'card' }, el('h2', {}, 'ייבוא היסטוריה לשיחה או לקבוצה'), el('p', {}, 'מספר שצורף לקבוצה לא מקבל את מה שנכתב בה קודם. מביאים את זה מטלפון שההודעות נמצאות בו:'),
+      el('ol', {}, el('li', {}, 'פותחים בו את השיחה או הקבוצה, ובתפריט בוחרים "ייצוא צ\'אט" ואז "כולל מדיה".'), el('li', {}, 'שומרים את הקובץ (ZIP), או שולחים אותו במייל למחשב.'), el('li', {}, 'בוחרים כאן את השיחה, לוחצים "בחירת קובץ וייבוא" ובוחרים אותו. לפני שמשהו עובר מוצג סיכום, ורק אחרי אישור ההודעות נכנסות למרחב.')),
+      el('div', { className: 'row' }, el('div', { className: 'grow' }, target), ...bring(() => list.find((c) => c.wa === target.value), 'primary', 'בחירת קובץ וייבוא')),
+      el('p', { className: 'hint' }, 'אותו ייבוא נמצא גם בכפתור "ייבוא מקובץ" ליד כל שיחה ברשימה למטה.')),
     list.length > 8 && el('div', { className: 'field' }, search), box];
 }
 
