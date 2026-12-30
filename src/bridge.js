@@ -12,9 +12,12 @@ const sha = (t) => createHash('sha1').update(t).digest('hex');
 const uuid = (t) => { const h = sha(t); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`; };
 const waId = (t) => `3EB0${sha(t).slice(0, 18).toUpperCase()}`;
 const chatId = (wa, id, n) => `${OWN_ID}${sha(`${wa}|${id}`).slice(0, 32)}-${n}`;
-const HISTORY = 5000, // whatever the phone still has
+const CHAT_PAST = 1000, SCREEN_DAYS = 90, SCREEN_FILES = 30, SCREEN_FILE = 20 * 1024 * 1024, // earlier messages of a space: how many go to WhatsApp; how far back the messages screen shows them, and with which files
+  HISTORY = 5000, // whatever the phone still has
    date = (ms) => new Date(ms).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 const DAY = 86_400_000, GIVE_UP = 3 * DAY, MIN = 60_000;
+/** A date as `date` writes it (Israel time) -> the moment it stands for. */
+const moment = (d, mo, y, h, mi) => { for (const off of [2, 3]) { const t = Date.UTC(y, mo - 1, d, h - off, mi), back = /(\d+)\.\d+\.\d+, (\d+):/.exec(date(t)); if (back && Number(back[1]) === d && Number(back[2]) === h) return t; } return Date.UTC(y, mo - 1, d, h - 2, mi); };
 
 /**
  * The two-way engine. Every message becomes a stored job first, and jobs of one chat and direction run in order,
@@ -363,9 +366,18 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     return written.some((m) => me(m.sender?.name));
   }
   const linkTo = (s, id, name, r, isGroup) => { ensure(id, name, isGroup); db.run('UPDATE links SET space=?, name=?, cursor=?, uri=?, as_bot=0, on_=1, last_at=? WHERE wa=?', s.name, name, new Date(r.from).toISOString(), s.spaceUri || `https://chat.google.com/app/chat/${s.name.split('/')[1]}`, now(), id); r.done = 1; };
+  /** A space that is joined to WhatsApp may hold earlier messages. They go to WhatsApp too, oldest first and before anything new, each with its writer and its date. */
+  async function chatPast(l, before) {
+    if (!settings().history) return;
+    const until = new Date(before).toISOString(), list = (await withLock(l.space, () => gc.list(l.space, new Date(0).toISOString()))).filter((x) => x.createTime <= until && !x.deleteTime && !x.privateMessageViewer && !isOwn(x)).slice(-CHAT_PAST);
+    if (!list.length) return;
+    db.tx(() => { for (const x of list) enqueue('gc2wa', l.wa, `gc|${x.name}`, { ...x, past: true }); });
+    db.log('info', 'הודעות קודמות מהצ\'אט', `${l.name}: ${list.length}`);
+  }
   async function startGroup(s, name, r, acc) {
     if (!await iWrote(s, r, acc)) return;
     const id = await newGroup(name, (x) => { linkTo(s, x, name, r, true); db.run('UPDATE links SET made=1, hist=1 WHERE wa=?', x); });
+    await chatPast(link(id), r.from).catch((e) => db.log('error', 'הודעות קודמות מהצ\'אט', e.message));
     await pollSpace(link(id)).catch(() => db.run('UPDATE links SET last_at=? WHERE wa=?', now(), id));
   }
   async function startChat(s, name, phone, r, acc) {
@@ -375,6 +387,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     const id = resolve([jid]), l = link(id);
     if (l?.space && await gc.exists(l.space)) { await note(s.name, '', `⚠️ כבר יש שיחה עם המספר הזה, במרחב "${l.name}", וההודעה מכאן לא נשלחה. ${l.uri || ''}`.trim()); return; }
     linkTo(s, id, name, r, false); db.log('info', 'שיחה חדשה מצ\'אט', name);
+    await chatPast(link(id), r.from).catch((e) => db.log('error', 'הודעות קודמות מהצ\'אט', e.message));
     await pollSpace(link(id)).catch(() => db.run('UPDATE links SET last_at=? WHERE wa=?', now(), id));
     await note(s.name, id, '✅ השיחה מחוברת לוואטסאפ. מה שכותבים כאן נשלח למספר הזה. אפשר לשנות את שם המרחב לשם של האדם.').catch((e) => db.log('error', 'שיחה חדשה מצ\'אט', e.message));
   }
@@ -400,7 +413,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     const s = settings(), acc = gc.status().account;
     const isMe = m.sender?.name === `users/${acc?.id}`;
     const name = (isMe && (s.myName || acc?.name)) || m.sender?.displayName || db.one('SELECT name FROM people WHERE id=?', m.sender?.name || '')?.name || 'משתמש בצ\'אט';
-    const head = l.is_group || s.namesInPrivate ? bold(name) : '';
+    const head = m.past ? bold(`${name} · ${date(Date.parse(m.createTime))}`) : l.is_group || s.namesInPrivate ? bold(name) : ''; // WhatsApp cannot back-date a message either
     let text = fromChatText(m);
     const items = [];
     for (const a of m.attachment || []) {
@@ -434,7 +447,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       const grp = settings().relay && db.one('SELECT grp FROM relay WHERE wa=?', id)?.grp; // the regular phone sees what was written in Chat too
       if (grp) { const gid = waId(`gc|${grp}|${mid}`), { mentions: _, ...same } = content; await deliver(grp, same, gid).then(() => remember(grp, gid, mid, true, [], content.text ?? content.caption ?? ''), (e) => db.log('error', 'קבוצה לטלפון שלי', e.message)); }
     }
-    said(l, { waId: waId(`${m.name}|${Math.max(0, out.findIndex((c) => c.text !== ''))}`), mine: isMe, author: name, text: words, quote: q ? { author: '', text: q.snippet } : null, files: items.map(asFile), at: Date.parse(m.createTime) || now() });
+    said(l, { waId: waId(`${m.name}|${Math.max(0, out.findIndex((c) => c.text !== ''))}`), mine: isMe, author: name, text: words, quote: q ? { author: '', text: q.snippet } : null, files: items.map(asFile), at: Date.parse(m.createTime) || now(), past: !!m.past });
   }
   const p2done = new Set();
 
@@ -498,6 +511,42 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     (kept.length ? kept : [null]).forEach((f, i) => { const key = mid(i ? lead + i : 0); enqueue('wa2gc', id, `wa|${id}|${key}`, { id: key, fromMe: true, as, authors: [], author: '', at: p.at, content: { text: i ? '' : p.text || '', ...(f ? { media: media(f) } : {}), ...(quote && !i ? { quote } : {}) }, ...(f ? { disk: f.path } : {}), ...(p.email ? { skipMail: p.email } : {}), ...(p.app && i ? { unheard: true } : {}) }); }); // a second file from the messages screen is already shown there
     run('wa2gc', id);
   }
+  /**
+   * What a space already holds goes to the messages screen: the messages of both sides, each at the time it was written.
+   * A message that came from WhatsApp is told apart from one written in Chat by the id it is remembered under.
+   */
+  async function toScreen(id, p) {
+    const l = link(id); if (!l?.space || !hear) return;
+    if (p.all) {
+      const list = (await withLock(l.space, () => gc.list(l.space, new Date(now() - SCREEN_DAYS * DAY).toISOString()))).filter((x) => !x.deleteTime && !x.privateMessageViewer);
+      const round = now(); db.tx(() => { for (const x of list) enqueue('fill', id, `fill|${round}|${x.name}`, { one: x }); enqueue('fill', id, `fillend|${id}|${round}`, { end: true }); });
+      if (list.length) db.log('info', 'מסך ההודעות', `${l.name}: ${list.length === 1 ? 'הודעה קודמת אחת' : `${list.length} הודעות קודמות`}`);
+      return;
+    }
+    if (p.end) { hear(l, { changed: true }); return; }
+    const x = p.one, rows = db.all('SELECT * FROM map WHERE chat_name=? ORDER BY at, rowid', x.name), mids = new Set(Array.from({ length: 12 }, (_, i) => waId(`${x.name}|${i}`)));
+    if (rows.some((r) => r.wa_id === '')) return; // a line of the bridge itself
+    const src = rows.find((r) => !mids.has(r.wa_id)), acc = gc.status().account, mine0 = x.sender?.name === `users/${acc?.id}`;
+    let text = fromChatText(x).replace(/[\u2061-\u2064]/g, ''), at = Date.parse(x.createTime) || now(), quote = null, mine = mine0, key = rows[0]?.wa_id || waId(`${x.name}|0`);
+    const bridge = !!src || x.clientAssignedMessageId?.startsWith(OWN_ID) || x.sender?.type === 'BOT' || (mine0 && !rows.length && /^\*[^*\n]+\*(\n|$)/.test(text)); // the last: written by the bridge as the account itself, and no longer remembered
+    let author = (mine && (settings().myName || acc?.name)) || x.sender?.displayName || db.one('SELECT name FROM people WHERE id=?', x.sender?.name || '')?.name || '';
+    if (bridge) { // written here by the bridge: the writer and the time stand in its first line
+      const lines = text.split('\n'), head = /^\*(.+)\*$/.exec(lines[0]);
+      if (head) {
+        const when = / · (\d{1,2})\.(\d{1,2})\.(\d{4}), (\d{1,2}):(\d{2})$/.exec(head[1]); author = head[1].replace(/ · \d+\.\d+\.\d{4}.*$/, ''); lines.shift(); if (when) at = moment(...when.slice(1).map(Number));
+        if (lines[0]?.startsWith('> ')) { const q = lines.shift().slice(2), cut = q.indexOf(': '); quote = cut > 0 && cut < 60 ? { author: q.slice(0, cut), text: q.slice(cut + 2) } : { author: '', text: q }; }
+        text = lines.join('\n');
+      }
+      mine = !!src?.from_me; key = src?.wa_id || waId(`old|${x.name}`);
+    }
+    const files = [], fresh = now() - at < SCREEN_FILES * DAY;
+    for (const a of x.attachment || []) {
+      const meta = { mime: a.contentType || 'application/octet-stream', name: a.contentName || 'file' };
+      if (!a.attachmentDataRef || !fresh) { files.push({ ...meta, gone: true }); continue; }
+      try { files.push({ ...meta, buf: await gc.download(a.attachmentDataRef.resourceName, SCREEN_FILE) }); } catch (e) { if (!e.permanent && p.tries < 3) throw e; files.push({ ...meta, gone: true }); }
+    }
+    hear(l, { waId: key, mine, author, text, quote, files, at, past: true, fill: true });
+  }
   /** One earlier message of the chat as a letter: who wrote it, when, the words and the files. */
   async function mailOld(l, x, to, tries) {
     const m = db.one('SELECT * FROM mailers WHERE wa=? AND email=?', l.wa, to); if (!m || !mail?.configured()) return;
@@ -524,11 +573,11 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   }
 
   /* ---------- queue ---------- */
-  const up = { wa2gc: () => gc.ready(), hist: () => wa.ready() && gc.ready(), gc2wa: () => wa.ready() && gc.ready(), relay: () => wa.ready(), back: () => wa.ready(), mail: () => wa.ready() };
+  const up = { wa2gc: () => gc.ready(), hist: () => wa.ready() && gc.ready(), gc2wa: () => wa.ready() && gc.ready(), relay: () => wa.ready(), back: () => wa.ready(), mail: () => wa.ready(), fill: () => gc.ready() };
   function run(dir, id) {
     const lane = `${dir}|${id}`; if (running.has(lane)) return running.get(lane);
-    const old = [...running.keys()].filter((k) => k.startsWith('hist|')).length;
-    if (dir === 'hist' ? old : running.size - old >= 6) return null; // the timer picks it up again
+    const old = [...running.keys()].filter((k) => k.startsWith('hist|')).length, fills = [...running.keys()].filter((k) => k.startsWith('fill|')).length; // earlier messages go one chat at a time, so new ones are never held up
+    if (dir === 'hist' ? old : dir === 'fill' ? fills : running.size - old - fills >= 6) return null; // the timer picks it up again
     const p = (async () => {
       for (;;) {
         if (!settings().active || !up[dir]()) return;
@@ -536,7 +585,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
         if (!j || j.next_at > now()) return;
         const payload = JSON.parse(j.payload, BufferJSON.reviver); payload.tries = j.tries;
         try {
-          await { wa2gc: toChat, gc2wa: toWhatsApp, hist: toHistory, relay: toRelay, back: toPerson, mail: fromMailbox }[dir](id, payload);
+          await { wa2gc: toChat, gc2wa: toWhatsApp, hist: toHistory, relay: toRelay, back: toPerson, mail: fromMailbox, fill: toScreen }[dir](id, payload);
           db.run('UPDATE jobs SET done=1, payload=NULL, error=NULL WHERE id=?', j.id);
         } catch (e) {
           if (!up[dir]()) return; // went offline in the middle: not the message's fault
@@ -568,6 +617,9 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (!filled && settings().history && wa.ready()) { // chats opened before this version, or before the switch was turned on
         filled = true;
         for (const l of db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 AND hist=0')) { const m = db.one("SELECT wa_id, from_me, at FROM map WHERE wa=? AND wa_id<>'' AND wa_id NOT LIKE 'zip-%' ORDER BY at LIMIT 1", l.wa); if (m) askHistory(l, { jid: l.wa, id: m.wa_id, fromMe: !!m.from_me, at: m.at }); }
+      }
+      if (hear) { // the messages screen starts with what each space already holds. Reading a space back takes the page for a while, so the chats go two minutes apart, the most active first
+        let i = 0; for (const l of db.all('SELECT wa FROM links WHERE space IS NOT NULL AND on_=1 AND filled=0 ORDER BY last_at DESC')) { const key = `fillall|${l.wa}|${now()}`; db.run('UPDATE links SET filled=1 WHERE wa=?', l.wa); enqueue('fill', l.wa, key, { all: true }); if (i) db.run('UPDATE jobs SET next_at=? WHERE key=?', now() + i * 2 * MIN, key); i++; }
       }
       const links = db.all('SELECT * FROM links WHERE space IS NOT NULL AND on_=1 ORDER BY last_at DESC'), due = new Map();
       if (now() - lastList > 6000) {

@@ -52,3 +52,14 @@ test('any other new space I write in gets one whatsapp group with my phone, and 
   const t = r.space('זר'); r.write(t, 'היי', 'users/66'); r.later(70_000); await r.turn(); assert.equal(r.wa.opened.length, 1);
   r.wa.groupFail = true; r.write(t, 'אני'); await r.turn(); await r.turn(); assert.equal(r.wa.opened.length, 2); r.wa.groupFail = false; r.later(300_000); await r.turn(); assert.equal(r.wa.opened.length, 3); assert.match(r.wa.sent.at(-1).content.text, /אני$/);
 });
+test('a space that held messages before it was joined to WhatsApp sends them there first, oldest first, each with its writer and date', async () => {
+  const r = rig(); r.settings.history = true; r.wa.past = [];
+  const s = r.space('תכנון'); r.write(s, 'ראשונה שלי'); r.write(s, 'של אחר', 'users/66'); await r.turn(); assert.equal(r.wa.sent.length, 0); r.later(130_000); await r.turn();
+  s.displayName = '050-111 2222'; r.write(s, 'עכשיו מחברים'); await r.turn(); await r.turn();
+  const got = r.wa.sent.map((x) => x.content.text); assert.ok(r.wa.sent.every((x) => x.jid === PN)); assert.equal(got.length, 3, got.join(' | '));
+  assert.match(got[0], /^\*אני בגוגל · \d+\.\d+\.\d{4}, \d\d:\d\d\*\nראשונה שלי$/); assert.match(got[1], /^\*זר · \d+\.\d+\.\d{4}, \d\d:\d\d\*\nשל אחר$/); assert.equal(got[2], '*אני בגוגל*\nעכשיו מחברים');
+  r.later(130_000); await r.turn(); await r.turn(); assert.equal(r.wa.sent.length, 3, 'never twice'); assert.deepEqual(r.db.all("SELECT detail FROM log WHERE level='error'"), []);
+
+  const q = rig(), t = q.space('תכנון'); q.write(t, 'ישנה'); await q.turn(); q.later(130_000); await q.turn(); t.displayName = '050-111 2222'; q.write(t, 'חדשה'); await q.turn(); await q.turn();
+  assert.deepEqual(q.wa.sent.map((x) => x.content.text), ['*אני בגוגל*\nחדשה'], 'with earlier messages switched off, only what is new passes');
+});

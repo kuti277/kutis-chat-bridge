@@ -48,6 +48,7 @@ export function createApp({ db, dir, send = fetch, now = Date.now }) {
   return {
     /** Called by the bridge for everything that passes: a message, a correction, a deletion, a reaction. */
     hear(l, e) {
+      if (e.changed) { tell({ wa: l.wa }); return; }
       if (e.revoke) { for (const r of db.all('SELECT * FROM msgs WHERE wa=? AND (wa_id=? OR wa_id LIKE ?)', l.wa, e.revoke, `${e.revoke}#%`)) { drop(r.file); db.run('DELETE FROM msgs WHERE id=?', r.id); } tell({ wa: l.wa }); return; }
       if (e.edit) { if (db.run('UPDATE msgs SET text=?, edited=1 WHERE wa=? AND wa_id=?', e.text || '', l.wa, e.edit).changes) tell({ wa: l.wa }); return; }
       if (e.react) {
@@ -55,15 +56,16 @@ export function createApp({ db, dir, send = fetch, now = Date.now }) {
         const list = JSON.parse(r.reacts || '[]').filter((x) => x.name !== e.author); if (e.text) list.push({ text: String(e.text).slice(0, 16), name: e.author || '' });
         db.run('UPDATE msgs SET reacts=? WHERE id=?', JSON.stringify(list.slice(-30)), r.id); tell({ wa: l.wa }); return;
       }
-      const files = (e.files || []).filter((f) => f?.buf?.length); if (!e.text && !files.length) return;
+      const files = (e.files || []).filter((f) => f?.buf?.length || f?.gone); if (!e.text && !files.length) return; // gone: a file that is only named, not kept
       const at = e.at || now(), quote = e.quote?.text ? JSON.stringify({ author: e.quote.author || '', text: snippet(e.quote.text, 140) }) : null; let added = 0;
+      if (e.fill && db.one('SELECT 1 FROM msgs WHERE wa=? AND at=? AND author=?', l.wa, at, e.author || '')) return; // it passed while the earlier ones were being read
       (files.length ? files : [null]).forEach((f, i) => {
         const id = i ? `${e.waId}#${i}` : e.waId; if (row(l.wa, id)) return;
-        let name = null; if (f && f.buf.length <= MAX_FILE) { name = randomBytes(12).toString('hex'); writeFileSync(join(dir, name), f.buf); }
-        db.run('INSERT INTO msgs(wa,wa_id,at,mine,author,text,quote,file,mime,fname,size) VALUES(?,?,?,?,?,?,?,?,?,?,?)', l.wa, id, at, e.mine ? 1 : 0, e.author || '', i ? '' : e.text || '', i ? null : quote, name, f ? String(f.mime || 'application/octet-stream').split(';')[0] : null, f ? String(f.name || 'file').slice(-150) : null, f ? f.buf.length : null); added++;
+        let name = null; if (f?.buf && f.buf.length <= MAX_FILE) { name = randomBytes(12).toString('hex'); writeFileSync(join(dir, name), f.buf); }
+        db.run('INSERT INTO msgs(wa,wa_id,at,mine,author,text,quote,file,mime,fname,size,old) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', l.wa, id, at, e.mine ? 1 : 0, e.author || '', i ? '' : e.text || '', i ? null : quote, name, f ? String(f.mime || 'application/octet-stream').split(';')[0] : null, f ? String(f.name || 'file').slice(-150) : null, f ? f.buf?.length ?? null : null, e.past ? 1 : 0); added++;
       });
       if (!added) return;
-      tell({ wa: l.wa });
+      if (!e.fill) tell({ wa: l.wa }); // a chat that is being filled in tells once, at its end
       if (!e.mine && !e.past) pushing = pushing.then(() => notify(l, e)).catch(() => {});
     },
     /** A message the owner wrote in this screen, shown at once. Its files are already in the folder, under `stored`. */
@@ -75,7 +77,7 @@ export function createApp({ db, dir, send = fetch, now = Date.now }) {
     /** A file that is about to be sent from this screen. */
     keep(buf) { const name = randomBytes(12).toString('hex'); writeFileSync(join(dir, name), buf); return { stored: name, path: join(dir, name) }; },
     chats() {
-      return db.all(`SELECT l.wa, l.name, l.is_group, l.on_, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM msgs m WHERE m.wa=l.wa AND m.mine=0 AND m.id>COALESCE(l.seen,0)) unread,
+      return db.all(`SELECT l.wa, l.name, l.is_group, l.on_, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM msgs m WHERE m.wa=l.wa AND m.mine=0 AND m.old=0 AND m.id>COALESCE(l.seen,0)) unread,
         (SELECT id FROM msgs m WHERE m.wa=l.wa ORDER BY at DESC, id DESC LIMIT 1) last FROM links l WHERE l.space IS NOT NULL ORDER BY (SELECT MAX(at) FROM msgs m WHERE m.wa=l.wa) DESC, l.last_at DESC LIMIT 500`)
         .map((c) => { const m = c.last && db.one('SELECT at, mine, author, text, fname FROM msgs WHERE id=?', c.last); return { wa: c.wa, name: c.name, group: !!c.is_group, on: !!c.on_, unread: c.unread, at: m?.at || 0, last: m ? `${c.is_group && !m.mine && m.author ? `${m.author}: ` : ''}${snippet(m.text, 80) || (m.fname ? '📎 קובץ' : '')}` : '' }; });
     },

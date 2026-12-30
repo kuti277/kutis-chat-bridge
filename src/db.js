@@ -30,6 +30,8 @@ export function openDb(file) {
   if (!db.prepare('PRAGMA table_info(links)').all().some((c) => c.name === 'hist')) db.exec('ALTER TABLE links ADD COLUMN hist INTEGER DEFAULT 0'); // earlier messages were already asked for
   if (!db.prepare('PRAGMA table_info(links)').all().some((c) => c.name === 'made')) db.exec('ALTER TABLE links ADD COLUMN made INTEGER DEFAULT 0'); // a WhatsApp group the bridge opened for a space
   if (!db.prepare('PRAGMA table_info(links)').all().some((c) => c.name === 'seen')) db.exec('ALTER TABLE links ADD COLUMN seen INTEGER DEFAULT 0'); // the last message that was read in the messages screen
+  if (!db.prepare('PRAGMA table_info(links)').all().some((c) => c.name === 'filled')) db.exec('ALTER TABLE links ADD COLUMN filled INTEGER DEFAULT 0'); // the messages screen already got what the space held
+  if (!db.prepare('PRAGMA table_info(msgs)').all().some((c) => c.name === 'old')) db.exec('ALTER TABLE msgs ADD COLUMN old INTEGER DEFAULT 0'); // an earlier message that came in later: it is shown, and never counted as unread
   const cache = new Map();
   const q = (sql) => cache.get(sql) || (cache.set(sql, db.prepare(sql)), cache.get(sql));
   const one = (sql, ...a) => q(sql).get(...a);

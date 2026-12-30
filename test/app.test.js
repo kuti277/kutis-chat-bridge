@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDecipheriv, createECDH, createPublicKey, hkdfSync, randomBytes, verify } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.js';
@@ -138,4 +138,31 @@ test('the messages screen over the server: pages, chats, sending with a file, th
     await s.close(); s = await boot({ host: '0.0.0.0', password: 'long-enough-pw' });
     assert.equal((await fetch(`${s.url}/api/app/chats`, { headers: { cookie } })).status, 200, 'the phone stays signed in after the nightly update'); assert.equal((await fetch(`${s.url}/api/app/chats`, { headers: { cookie: 'kbridge=other' } })).status, 401);
   } finally { await s.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('the messages screen starts with what the space already holds: both sides, at their real times, earlier ones never counted as unread', async () => {
+  const r = rig(), two = Date.now() - 2 * 86_400_000;
+  try {
+    await r.from({ conversation: 'חיה ראשונה' }); await r.settle(); r.g.say('spaces/S1', { text: 'מהצ\'אט' }); await r.settle();
+    r.settings.history = true; r.wa.past = [];
+    r.wa.files.set('OLDPIC', Buffer.from('old-jpeg'));
+    r.bridge.fromHistory({ ids: [GROUP], isGroup: true, chatName: 'משפחה', list: [
+      { id: 'OLD1', fromMe: false, authors: ['777@lid'], author: 'יוסי לוי', at: two, raw: { key: { id: 'OLD1', remoteJid: GROUP }, message: { conversation: 'מלפני יומיים' } } },
+      { id: 'OLDPIC', fromMe: true, authors: [], author: '', at: two + 60_000, raw: { key: { id: 'OLDPIC', remoteJid: GROUP, fromMe: true }, message: { imageMessage: { mimetype: 'image/jpeg', fileLength: 8, caption: 'שלי, ישנה' } } } }] });
+    await r.settle(); await r.settle();
+    const live = r.app.messages(GROUP); assert.deepEqual(live.map((m) => m.text), ['מלפני יומיים', 'שלי, ישנה', 'חיה ראשונה', 'מהצ\'אט'], 'earlier messages stand where their time puts them');
+    assert.equal(r.app.chats()[0].unread, 2, 'only what came now is unread'); assert.equal(r.pushed.length, 0);
+
+    // a bridge that gets the screen only now: nothing was kept, and everything is read back from the space
+    r.db.run('DELETE FROM msgs'); r.db.run('UPDATE links SET filled=0, seen=0'); rmSync(join(r.dir, 'app'), { recursive: true, force: true }); mkdirSync(join(r.dir, 'app'));
+    await r.settle(); await r.settle();
+    const back = r.app.messages(GROUP);
+    assert.deepEqual(back.map((m) => [m.mine, m.author, m.text]), [[false, 'יוסי לוי', 'מלפני יומיים'], [true, 'קותיס', 'שלי, ישנה'], [false, 'יוסי לוי', 'חיה ראשונה'], [false, 'דנה כהן', 'מהצ\'אט']]);
+    assert.ok(Math.abs(back[0].at - two) < 61_000 && Math.abs(back[1].at - two - 60_000) < 61_000, 'the time is the one written next to the name, not the time it was copied');
+    assert.deepEqual([back[1].file.mime, back[1].file.here, back[1].file.size], ['image/jpeg', true, 8]); assert.deepEqual(back.map((m) => m.key).slice(0, 3), ['OLD1', 'OLDPIC', 'W1'], 'known by the same ids, so answering and reacting work');
+    assert.equal(r.app.chats()[0].unread, 0); assert.equal(r.app.chats()[0].last, 'דנה כהן: מהצ\'אט'); assert.equal(r.pushed.length, 0);
+    await r.settle(); assert.equal(r.app.messages(GROUP).length, 4, 'and only once');
+    await r.from({ conversation: 'חדשה' }); await r.settle(); assert.equal(r.app.chats()[0].unread, 1); assert.ok(r.app.messages(GROUP).some((m) => m.text === 'חדשה'));
+    assert.deepEqual(errors(r), []);
+  } finally { r.end(); }
 });
