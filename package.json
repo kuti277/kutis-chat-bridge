@@ -1,6 +1,6 @@
 {
   "name": "kutis-chat-bridge",
-  "version": "1.15.1",
+  "version": "1.16.0",
   "description": "גשר דו-כיווני בין וואטסאפ לגוגל צ'אט - קותיס מערכות תקשורת",
   "private": true,
   "type": "module",

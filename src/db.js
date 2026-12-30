@@ -22,6 +22,7 @@ export function openDb(file) {
     CREATE TABLE IF NOT EXISTS msgs(id INTEGER PRIMARY KEY, wa TEXT, wa_id TEXT, at INTEGER, mine INTEGER, author TEXT, text TEXT, quote TEXT, file TEXT, mime TEXT, fname TEXT, size INTEGER, reacts TEXT, edited INTEGER DEFAULT 0, UNIQUE(wa, wa_id)); -- what the bridge's own messages screen shows
     CREATE INDEX IF NOT EXISTS msgs_chat ON msgs(wa, at, id);
     CREATE TABLE IF NOT EXISTS pushsubs(endpoint TEXT PRIMARY KEY, p256dh TEXT, auth TEXT, at INTEGER); -- phones that asked to be told about a new message
+    CREATE TABLE IF NOT EXISTS mailbox(addr TEXT PRIMARY KEY, name TEXT, subject TEXT, refs TEXT, seen INTEGER DEFAULT 0, at INTEGER); -- a conversation by mail in the messages screen: one for each address
     CREATE TABLE IF NOT EXISTS rmap(grp TEXT, id TEXT, wa_id TEXT, from_me INTEGER, author TEXT, snippet TEXT, at INTEGER, own INTEGER, PRIMARY KEY(grp, id));
     CREATE INDEX IF NOT EXISTS rmap_wa ON rmap(grp, wa_id);
     CREATE TABLE IF NOT EXISTS past(jid TEXT, id TEXT, at INTEGER, raw TEXT, PRIMARY KEY(jid, id)); -- what the phone sends once, right after linking

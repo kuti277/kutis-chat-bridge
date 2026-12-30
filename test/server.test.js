@@ -170,3 +170,39 @@ test('a message whose file the export left out is not passed again when it alrea
     assert.equal(j.count, 2, 'the caption and one file are known; a second file of that time and the new message are not'); assert.equal(j.known, 2); await post(`${s.url}/api/chats/import`, { file: j.file, go: false });
   } finally { await s.close(); }
 });
+test('the open door serves the messages screen alone, and limits wrong passwords for each visitor and for all of them', async () => {
+  const s = await boot({ host: '0.0.0.0', password: 'long-enough-pw', appPort: 0 }), door = `http://127.0.0.1:${s.appPort}`, from = (ip) => ({ 'x-forwarded-for': ip });
+  try {
+    assert.ok(s.appPort && s.appPort !== s.port);
+    const home = await fetch(`${door}/`, { redirect: 'manual' }); assert.equal(home.status, 302); assert.equal(home.headers.get('location'), '/m');
+    for (const p of ['/m', '/m.js', '/m.css', '/sw.js', '/manifest.json', '/icon-192.png', '/health']) assert.equal((await fetch(door + p)).status, 200, p);
+    for (const p of ['/app.js', '/style.css', '/screen.html', '/api/state', '/api/settings', '/api/log', '/api/chats']) assert.equal((await fetch(door + p)).status, 404, p);
+    assert.equal((await post(`${door}/api/settings`, { active: false })).status, 404); assert.equal((await post(`${door}/api/setup`, { password: 'another-long-one' })).status, 404); assert.equal((await fetch(`${door}/api/app/chats`)).status, 401);
+    for (let i = 0; i < 5; i++) assert.equal((await post(`${door}/api/login`, { password: 'x' }, from('203.0.113.5'))).status, 401);
+    assert.equal((await post(`${door}/api/login`, { password: 'long-enough-pw' }, from('203.0.113.5'))).status, 429, 'this visitor waits a minute');
+    const ok = await post(`${door}/api/login`, { password: 'long-enough-pw' }, from('203.0.113.6')); assert.equal(ok.status, 200); const cookie = ok.headers.get('set-cookie').split(';')[0];
+    assert.equal((await fetch(`${door}/api/app/chats`, { headers: { cookie } })).status, 200); assert.equal((await fetch(`${door}/api/settings`, { headers: { cookie } })).status, 404, 'also not for who is signed in');
+    for (let i = 0; i < 25; i++) assert.equal((await post(`${door}/api/login`, { password: 'x' }, from(`198.51.100.${i}`))).status, 401);
+    assert.equal((await post(`${door}/api/login`, { password: 'long-enough-pw' }, from('198.51.100.200'))).status, 429, 'after thirty wrong ones the door is locked for all');
+    assert.equal((await fetch(`${door}/api/app/chats`, { headers: { cookie } })).status, 200, 'who is inside stays inside'); assert.equal((await post(`${s.url}/api/login`, { password: 'long-enough-pw' })).status, 200, 'the door at home is not locked');
+  } finally { await s.close(); }
+});
+test('a conversation by mail in the messages screen: a letter comes in, an answer leaves in its thread, and a new one starts with its subject', async () => {
+  const sent = [], inbox = [], box = { user: 'bridge@example.com' };
+  const mailFactory = () => ({ configured: () => true, status: () => box, idle: async () => {}, send: async (m) => { if (m.to.startsWith('bad@')) throw new Error('שרת המייל סירב'); sent.push(m); }, poll: async (take) => { let n = 0; while (inbox.length) if (await take(inbox.shift())) n++; return n; } });
+  const s = await boot({ mailFactory }), get = async (p) => (await fetch(`${s.url}/api/${p}`)).json(), send = async (b) => { const r = await post(`${s.url}/api/app/send`, b); return { status: r.status, ...(await r.json()) }; };
+  try {
+    inbox.push({ from: 'bridge@example.com', subject: 'לעצמי', id: 'self@example.com', refs: [], text: 'לא נכנס', files: [] }, { from: 'dana@example.com', fromName: 'דנה', subject: 'הצעת מחיר', id: 'a1@example.com', refs: [], text: 'שלום', files: [] }); await s.readMailbox();
+    let r = await get('app/chats'); assert.equal(r.mail, 'bridge@example.com'); assert.deepEqual(r.chats.map((c) => [c.wa, c.name, c.unread]), [['mail:dana@example.com', 'דנה', 1]]);
+    assert.equal((await send({ wa: 'mail:dana@example.com', text: ' ' })).error, 'אין מה לשלוח'); assert.equal((await send({ wa: 'mail:nobody@example.com', text: 'x' })).error, 'השיחה לא נמצאה');
+    const first = (await get('app/messages?wa=mail%3Adana%40example.com'))[0]; assert.equal((await send({ wa: 'mail:dana@example.com', text: 'תשובה שלי', quote: first.key })).status, 200);
+    assert.deepEqual([sent[0].to, sent[0].subject, sent[0].refs, sent[0].text], ['dana@example.com', 'Re: הצעת מחיר', ['a1@example.com'], '> *הצעת מחיר* שלום\n\nתשובה שלי']); assert.match(sent[0].id, /^kma\.[0-9a-f]{24}$/);
+    assert.deepEqual((await get('app/messages?wa=mail%3Adana%40example.com')).map((m) => [m.text, m.mine]), [['*הצעת מחיר*\nשלום', false], ['תשובה שלי', true]]); assert.equal((await get('app/chats')).chats[0].unread, 0);
+    assert.equal((await post(`${s.url}/api/app/react`, { wa: 'mail:dana@example.com', key: first.key, text: '👍' })).status, 400);
+    assert.equal((await post(`${s.url}/api/app/mail`, { to: 'not an address' })).status, 400); assert.equal((await post(`${s.url}/api/app/mail`, { to: 'bridge@example.com' })).status, 400);
+    r = await (await post(`${s.url}/api/app/mail`, { to: ' Yossi@Example.com ', subject: 'פגישה' })).json(); assert.equal(r.wa, 'mail:yossi@example.com'); await send({ wa: r.wa, text: 'מתי נוח?' });
+    assert.deepEqual([sent[1].to, sent[1].subject, sent[1].refs], ['yossi@example.com', 'פגישה', []]); assert.equal((await get('app/messages?wa=mail%3Ayossi%40example.com'))[0].text, '*פגישה*\nמתי נוח?');
+    await send({ wa: r.wa, text: 'ועוד שאלה' }); assert.deepEqual([sent[2].subject, sent[2].refs], ['Re: פגישה', [sent[1].id]]);
+    await post(`${s.url}/api/app/mail`, { to: 'bad@example.com', subject: 'x' }); const no = await send({ wa: 'mail:bad@example.com', text: 'לא יוצא' }); assert.equal(no.status, 400); assert.equal(no.error, 'שרת המייל סירב'); assert.equal((await get('app/messages?wa=mail%3Abad%40example.com')).length, 0, 'what did not leave is not shown as sent');
+  } finally { await s.close(); }
+});

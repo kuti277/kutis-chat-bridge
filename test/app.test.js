@@ -166,3 +166,19 @@ test('the messages screen starts with what the space already holds: both sides, 
     assert.deepEqual(errors(r), []);
   } finally { r.end(); }
 });
+test('a letter becomes a conversation by mail: its subject is written once, it counts as unread, and it sits among the chats by time', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kcb-app-')), db = openDb(join(dir, 'b.db')), pushed = []; let t = 1_000_000;
+  const app = createApp({ db, dir: join(dir, 'app'), now: () => t, send: async (url, init) => { pushed.push({ url, ...init }); return { status: 201 }; } });
+  try {
+    assert.equal(app.mailIn({ from: '', text: 'x' }), false);
+    assert.equal(app.mailIn({ from: 'Dana@Example.com', fromName: 'דנה כהן', subject: 'הצעת מחיר', id: 'a1@example.com', refs: [], text: 'שלום', files: [{ buf: Buffer.from('pdf'), mime: 'application/pdf', name: 'a.pdf' }] }), true);
+    t += 1000; assert.equal(app.mailIn({ from: 'dana@example.com', fromName: 'דנה כהן', subject: 'Re: הצעת מחיר', id: 'a2@example.com', refs: ['a1@example.com'], text: 'ועוד משהו', files: [] }), true);
+    assert.equal(app.mailIn({ from: 'dana@example.com', subject: 'Re: הצעת מחיר', id: 'a2@example.com', refs: [], text: 'ועוד משהו', files: [] }), true, 'the same letter twice adds nothing');
+    const [c] = app.chats(); assert.deepEqual([c.wa, c.name, c.mail, c.unread, c.last, c.group], ['mail:dana@example.com', 'דנה כהן', 'dana@example.com', 2, 'ועוד משהו', false]);
+    assert.deepEqual(app.messages(c.wa).map((m) => [m.text, m.mine, m.file?.name || '']), [['*הצעת מחיר*\nשלום', false, 'a.pdf'], ['ועוד משהו', false, '']]);
+    assert.deepEqual(app.mailChat(c.wa).refs, ['a1@example.com', 'a2@example.com']); assert.equal(app.mailChat('1@g.us'), null);
+    app.wrote({ wa: c.wa }, 'kma.1', { author: 'אני', text: 'תשובה', quote: '', files: [] }); app.mailSent('dana@example.com', 'kma.1'); assert.equal(app.chats()[0].unread, 0); assert.equal(app.mailChat(c.wa).refs.at(-1), 'kma.1');
+    t += 1000; app.mailIn({ from: 'dana@example.com', subject: 'נושא אחר', id: 'a3@example.com', refs: [], text: 'חדש', files: [] }); assert.equal(app.chats()[0].unread, 1); assert.equal(app.messages(c.wa).at(-1).text, '*נושא אחר*\nחדש'); app.seen(c.wa); assert.equal(app.chats()[0].unread, 0);
+    t += 1000; assert.equal(app.mailStart('yossi@example.com', '', 'פגישה'), 'mail:yossi@example.com'); assert.deepEqual(app.chats().map((x) => x.name), ['yossi@example.com', 'דנה כהן']); assert.deepEqual(app.mailChat('mail:yossi@example.com').refs, []);
+  } finally { await app.idle(); db.close(); }
+});

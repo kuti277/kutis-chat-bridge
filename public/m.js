@@ -54,25 +54,25 @@ function bubble(m, group) {
   if (!open) return [b];
   return [b, el('div', { className: `acts${m.mine ? ' mine' : ''}` },
     el('button', { type: 'button', className: 'txt', onclick: () => { reply = m; openFor = 0; draw(false); showReply(); $('#text').focus(); } }, 'תגובה'),
-    ...EMOJI.map((x) => el('button', { type: 'button', 'aria-label': `תגובה ${x}`, onclick: act(async () => { openFor = 0; draw(false); await api('app/react', { wa: now, key: m.key, text: x }); }) }, x)),
+    ...(now.startsWith('mail:') ? [] : EMOJI).map((x) => el('button', { type: 'button', 'aria-label': `תגובה ${x}`, onclick: act(async () => { openFor = 0; draw(false); await api('app/react', { wa: now, key: m.key, text: x }); }) }, x)),
     m.text && el('button', { type: 'button', className: 'txt', onclick: act(async () => { await navigator.clipboard.writeText(m.text); openFor = 0; draw(false); toast('הועתק'); }) }, 'העתקה'))];
 }
 function showReply() { const r = $('#reply'); r.hidden = !reply; if (reply) r.firstElementChild.textContent = `בתגובה אל ${reply.mine ? 'עצמך' : reply.author || 'הודעה'}: ${reply.text || reply.file?.name || ''}`; }
 function showPicked() { const p = $('#picked'); p.hidden = !picked.length; p.replaceChildren(el('span', {}, picked.map((f) => f.name).join(', ')), el('button', { type: 'button', className: 'icon', 'aria-label': 'הסרת הקבצים', onclick: () => { picked = []; showPicked(); } }, '×')); }
 
 function drawChats() {
-  const q = $('#find').value.trim(), shown = chats.filter((c) => c.name.includes(q)), unread = chats.reduce((n, c) => n + c.unread, 0);
+  const q = $('#find').value.trim(), shown = chats.filter((c) => c.name.includes(q) || (c.mail || '').includes(q.toLowerCase())), unread = chats.reduce((n, c) => n + c.unread, 0);
   document.title = unread ? `(${unread}) הודעות הגשר` : 'הודעות הגשר'; navigator.setAppBadge?.(unread).catch(() => {});
   $('#chats').replaceChildren(...(shown.length ? shown.map((c) => el('button', { type: 'button', role: 'listitem', className: `chat${c.wa === now ? ' on' : ''}`, onclick: () => go(c.wa) },
-    el('div', {}, el('b', { dir: 'auto' }, c.name), el('span', { dir: 'auto' }, c.last || (c.group ? 'קבוצה' : 'שיחה'))), el('time', {}, short(c.at)), c.unread > 0 && el('span', { className: 'dot', 'aria-label': `${c.unread} שלא נקראו` }, String(c.unread)))) : [el('p', { className: 'empty' }, chats.length ? 'אין שיחה בשם הזה' : loaded ? 'עוד אין שיחות. הן מופיעות כאן כשעוברת בהן הודעה.' : 'טוען…')]));
+    el('div', {}, el('b', { dir: 'auto' }, c.mail ? `✉️ ${c.name}` : c.name), el('span', { dir: 'auto' }, c.last || (c.mail ? c.mail : c.group ? 'קבוצה' : 'שיחה'))), el('time', {}, short(c.at)), c.unread > 0 && el('span', { className: 'dot', 'aria-label': `${c.unread} שלא נקראו` }, String(c.unread)))) : [el('p', { className: 'empty' }, chats.length ? 'אין שיחה בשם הזה' : loaded ? 'עוד אין שיחות. הן מופיעות כאן כשעוברת בהן הודעה.' : 'טוען…')]));
 }
 function draw(stick = true) {
   const feed = $('#feed'), c = chats.find((x) => x.wa === now), atEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80, kids = [];
-  $('#title').textContent = c?.name || '';
+  $('#title').textContent = c ? (c.mail ? `✉️ ${c.name}` : c.name) : ''; $('#text').placeholder = c?.mail ? 'מייל' : 'הודעה'; $('#text').setAttribute('aria-label', c?.mail ? `מייל אל ${c.mail}` : 'הודעה');
   if (list.length >= 60 && list.length % 60 === 0) kids.push(el('button', { type: 'button', className: 'more', onclick: act(older) }, 'הודעות קודמות'));
   let day = '';
   for (const m of list) { const d = dayOf(m.at); if (d !== day) { day = d; kids.push(el('div', { className: 'day' }, d)); } kids.push(...bubble(m, c?.group)); }
-  if (!list.length) kids.push(el('p', { className: 'empty' }, 'כאן יופיעו ההודעות של השיחה, מרגע שהמסך הזה הותקן.'));
+  if (!list.length) kids.push(el('p', { className: 'empty' }, c?.mail ? `כאן יופיעו המיילים מול ${c.mail}. מה שתכתוב כאן יישלח לכתובת הזאת במייל.` : 'כאן יופיעו ההודעות של השיחה, מרגע שהמסך הזה הותקן.'));
   feed.replaceChildren(...kids); if (stick && atEnd) feed.scrollTop = feed.scrollHeight;
 }
 async function older() { const first = list[0], feed = $('#feed'), h = feed.scrollHeight; const more = await api(`app/messages?wa=${encodeURIComponent(now)}&at=${first.at}&id=${first.id}`); if (!more.length) { toast('אין הודעות קודמות'); return; } list = [...more, ...list]; draw(false); feed.scrollTop = feed.scrollHeight - h; }
@@ -91,6 +91,21 @@ function go(wa, push = true) {
   $('#app').className = now ? 'talk' : 'list'; if (push && decodeURIComponent(location.hash.slice(1)) !== now) history[now ? 'pushState' : 'replaceState'](null, '', now ? `#${encodeURIComponent(now)}` : '/m');
   drawChats(); draw(); if (now) load(true).catch((e) => toast(e.message, true));
 }
+
+/** A new conversation by mail: an address and a subject, and then it is written like any chat. */
+function newMail() {
+  const to = el('input', { type: 'email', id: 'mailTo', dir: 'ltr', required: true, autocomplete: 'email', placeholder: 'name@example.com' }), sub = el('input', { id: 'mailSub', maxLength: 200, autocomplete: 'off' });
+  const close = () => { document.removeEventListener('keydown', esc); veil.remove(); }, esc = (e) => { if (e.key === 'Escape') close(); };
+  const veil = el('div', { className: 'veil', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'mailNew', onclick: (e) => { if (e.target === veil) close(); } },
+    el('form', { className: 'login', onsubmit: act(async (e) => { e.preventDefault(); const r = await api('app/mail', { to: to.value, subject: sub.value }); close(); await refresh(); go(r.wa); $('#text').focus(); }) },
+      el('b', { id: 'mailNew' }, 'מייל חדש'), el('label', { htmlFor: 'mailTo' }, 'אל (כתובת מייל)'), to, el('label', { htmlFor: 'mailSub' }, 'נושא'), sub,
+      el('button', { className: 'send' }, 'המשך לכתיבה'), el('button', { type: 'button', className: 'icon', onclick: close }, 'ביטול')));
+  document.addEventListener('keydown', esc); document.body.append(veil); to.focus();
+}
+/* The browser offers to put the screen on the home screen as an app; the button shows only then. */
+let offer = null;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); offer = e; $('#install').hidden = false; });
+window.addEventListener('appinstalled', () => { offer = null; $('#install').hidden = true; toast('האפליקציה הותקנה'); });
 
 /* ---------- writing ---------- */
 async function upload(f) {
@@ -150,6 +165,8 @@ function login(setup) {
 }
 
 $('#find').oninput = drawChats;
+$('#newmail').onclick = newMail;
+$('#install').onclick = act(async () => { if (!offer) return; const o = offer; offer = null; $('#install').hidden = true; o.prompt(); await o.userChoice; });
 $('#feed').onscroll = () => { const f = $('#feed'); pinned = f.scrollHeight - f.scrollTop - f.clientHeight < 80; };
 $('#back').onclick = () => go('');
 $('#write').onsubmit = act(async (e) => { e.preventDefault(); await send(); });

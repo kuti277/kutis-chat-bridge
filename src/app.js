@@ -1,6 +1,6 @@
 // The bridge's own messages screen: what was said in each chat is kept here for a while, so a phone can read it,
 // answer, and be told about a new message, without WhatsApp and without Google Chat on that phone.
-import { createCipheriv, createECDH, createPrivateKey, generateKeyPairSync, hkdfSync, randomBytes, sign } from 'node:crypto';
+import { createCipheriv, createECDH, createHash, createPrivateKey, generateKeyPairSync, hkdfSync, randomBytes, sign } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { snippet } from './text.js';
@@ -30,6 +30,9 @@ export function createApp({ db, dir, send = fetch, now = Date.now }) {
   const ears = new Set(), tell = (ev) => { for (const fn of ears) try { fn(ev); } catch { /* a closed page */ } };
   const row = (wa, id) => db.one('SELECT * FROM msgs WHERE wa=? AND wa_id=?', wa, id);
   const drop = (name) => { if (name && /^[0-9a-f]{24}$/.test(name)) rmSync(join(dir, name), { force: true }); };
+  // a conversation by mail sits beside the WhatsApp chats under the name "mail:" and its address
+  const MAIL = 'mail:', topic = (s) => String(s || '').replace(/^((re|fw|fwd|השב|הועבר|תשובה)\s*:\s*)+/i, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const mark = (wa) => (wa.startsWith(MAIL) ? db.run('UPDATE mailbox SET seen=(SELECT COALESCE(MAX(id),0) FROM msgs WHERE wa=?) WHERE addr=?', wa, wa.slice(MAIL.length)) : db.run('UPDATE links SET seen=(SELECT COALESCE(MAX(id),0) FROM msgs WHERE wa=?) WHERE wa=?', wa, wa));
   const keys = () => {
     let k = db.get('push_keys', null);
     if (!k) { const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }), j = publicKey.export({ format: 'jwk' }); k = { private: privateKey.export({ format: 'jwk' }), public: b64(Buffer.concat([Buffer.from([4]), Buffer.from(j.x, 'base64url'), Buffer.from(j.y, 'base64url')])) }; db.set('push_keys', k); }
@@ -72,21 +75,45 @@ export function createApp({ db, dir, send = fetch, now = Date.now }) {
     wrote(l, id, { author, text, quote, files = [] }) {
       const q = quote ? db.one('SELECT author, text, fname FROM msgs WHERE wa=? AND wa_id=?', l.wa, quote) : null;
       (files.length ? files : [null]).forEach((f, i) => db.run('INSERT OR IGNORE INTO msgs(wa,wa_id,at,mine,author,text,quote,file,mime,fname,size) VALUES(?,?,?,1,?,?,?,?,?,?,?)', l.wa, i ? `${id}#${i}` : id, now(), author, i ? '' : text, !i && q ? JSON.stringify({ author: q.author, text: snippet(q.text || q.fname || 'הודעה', 140) }) : null, f?.stored || null, f?.mime || null, f?.name || null, f?.size ?? null));
-      db.run('UPDATE links SET seen=(SELECT COALESCE(MAX(id),0) FROM msgs WHERE wa=?) WHERE wa=?', l.wa, l.wa); tell({ wa: l.wa });
+      mark(l.wa); tell({ wa: l.wa });
     },
     /** A file that is about to be sent from this screen. */
     keep(buf) { const name = randomBytes(12).toString('hex'); writeFileSync(join(dir, name), buf); return { stored: name, path: join(dir, name) }; },
     chats() {
-      return db.all(`SELECT l.wa, l.name, l.is_group, l.on_, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM msgs m WHERE m.wa=l.wa AND m.mine=0 AND m.old=0 AND m.id>COALESCE(l.seen,0)) unread,
+      const own = db.all(`SELECT l.wa, l.name, l.is_group, l.on_, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM msgs m WHERE m.wa=l.wa AND m.mine=0 AND m.old=0 AND m.id>COALESCE(l.seen,0)) unread,
         (SELECT id FROM msgs m WHERE m.wa=l.wa ORDER BY at DESC, id DESC LIMIT 1) last FROM links l WHERE l.space IS NOT NULL ORDER BY (SELECT MAX(at) FROM msgs m WHERE m.wa=l.wa) DESC, l.last_at DESC LIMIT 500`)
         .map((c) => { const m = c.last && db.one('SELECT at, mine, author, text, fname FROM msgs WHERE id=?', c.last); return { wa: c.wa, name: c.name, group: !!c.is_group, on: !!c.on_, unread: c.unread, at: m?.at || 0, last: m ? `${c.is_group && !m.mine && m.author ? `${m.author}: ` : ''}${snippet(m.text, 80) || (m.fname ? '📎 קובץ' : '')}` : '' }; });
+      const mails = db.all(`SELECT b.addr, b.name, b.at made, (SELECT COUNT(*) FROM msgs m WHERE m.wa='mail:'||b.addr AND m.mine=0 AND m.id>COALESCE(b.seen,0)) unread,
+        (SELECT id FROM msgs m WHERE m.wa='mail:'||b.addr ORDER BY at DESC, id DESC LIMIT 1) last FROM mailbox b ORDER BY b.at DESC LIMIT 500`)
+        .map((c) => { const m = c.last && db.one('SELECT at, text, fname FROM msgs WHERE id=?', c.last); return { wa: MAIL + c.addr, name: c.name || c.addr, mail: c.addr, group: false, on: true, unread: c.unread, at: m?.at || c.made || 0, last: m ? snippet(m.text.replace(/\*/g, ''), 80) || (m.fname ? '📎 קובץ' : '') : '' }; });
+      return mails.length ? [...own, ...mails].sort((a, b) => b.at - a.at) : own;
     },
+    /** A letter that came to the bridge's mailbox and belongs to no WhatsApp chat: it is one more message in the conversation with its sender. */
+    mailIn(m) {
+      const addr = String(m.from || '').toLowerCase(); if (!addr) return false;
+      const wa = MAIL + addr, id = `in-${createHash('sha256').update(m.id || `${addr}|${m.subject}|${m.text}`).digest('hex').slice(0, 24)}`; if (row(wa, id)) return true;
+      const old = db.one('SELECT * FROM mailbox WHERE addr=?', addr), name = String(m.fromName || '').replace(/\s+/g, ' ').trim().slice(0, 80) || old?.name || '', subject = String(m.subject || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+      const head = subject && topic(subject) !== topic(old?.subject) ? `*${subject.replace(/\*/g, '')}*` : '', refs = [...new Set([...(m.refs || []), m.id].filter(Boolean))].slice(-12); // the subject is written once, when it changes
+      db.run('INSERT INTO mailbox(addr,name,subject,refs,seen,at) VALUES(?,?,?,?,0,?) ON CONFLICT(addr) DO UPDATE SET name=excluded.name, subject=excluded.subject, refs=excluded.refs, at=excluded.at', addr, name, subject || old?.subject || '', JSON.stringify(refs), now());
+      const files = (m.files || []).filter((f) => f?.buf?.length).slice(0, 10).map((f) => (f.buf.length <= MAX_FILE ? f : { gone: true, mime: f.mime, name: f.name }));
+      this.hear({ wa, name: name || addr, is_group: 0 }, { waId: id, author: name || addr, text: [head, String(m.text || '').slice(0, 20_000)].filter(Boolean).join('\n') || (files.length ? '' : '(מייל בלי תוכן)'), files });
+      return true;
+    },
+    /** The conversation by mail behind a chat name, or nothing. */
+    mailChat(wa) { const b = String(wa).startsWith(MAIL) && db.one('SELECT * FROM mailbox WHERE addr=?', String(wa).slice(MAIL.length)); return b ? { ...b, wa: MAIL + b.addr, refs: JSON.parse(b.refs || '[]') } : null; },
+    /** A conversation the owner starts. A new subject starts a new thread with that address. */
+    mailStart(addr, name, subject) {
+      db.run("INSERT INTO mailbox(addr,name,subject,refs,seen,at) VALUES(?,?,?,'[]',0,?) ON CONFLICT(addr) DO UPDATE SET name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE name END, refs=CASE WHEN excluded.subject<>'' THEN '[]' ELSE refs END, subject=CASE WHEN excluded.subject<>'' THEN excluded.subject ELSE subject END, at=excluded.at", addr, name || '', subject || '', now());
+      tell({ wa: MAIL + addr }); return MAIL + addr;
+    },
+    /** A letter left for this address: the next one answers it. */
+    mailSent(addr, id) { const b = db.one('SELECT refs FROM mailbox WHERE addr=?', addr); if (b) db.run('UPDATE mailbox SET refs=?, at=? WHERE addr=?', JSON.stringify([...JSON.parse(b.refs || '[]'), id].slice(-12)), now(), addr); },
     /** The newest messages of a chat, oldest first; `before` (a time and an id) pages back. */
     messages(wa, before = null, limit = 60) {
       const n = Math.min(200, Math.max(1, Number(limit) || 60)), rows = before ? db.all('SELECT * FROM msgs WHERE wa=? AND (at<? OR (at=? AND id<?)) ORDER BY at DESC, id DESC LIMIT ?', wa, before.at, before.at, before.id, n) : db.all('SELECT * FROM msgs WHERE wa=? ORDER BY at DESC, id DESC LIMIT ?', wa, n);
       return rows.reverse().map((m) => ({ id: m.id, key: m.wa_id, at: m.at, mine: !!m.mine, author: m.author, text: m.text, edited: !!m.edited, quote: m.quote ? JSON.parse(m.quote) : null, reacts: m.reacts ? JSON.parse(m.reacts) : [], file: m.mime ? { name: m.fname, mime: m.mime, size: m.size, here: !!m.file && existsSync(join(dir, m.file)), shown: SHOWN.test(m.mime) } : null }));
     },
-    seen(wa) { db.run('UPDATE links SET seen=(SELECT COALESCE(MAX(id),0) FROM msgs WHERE wa=?) WHERE wa=?', wa, wa); tell({ wa }); },
+    seen(wa) { mark(String(wa)); tell({ wa }); },
     /** Where a message's file is, for sending it to the page. */
     file(id) { const m = db.one('SELECT file, mime, fname FROM msgs WHERE id=?', Number(id)); if (!m?.file || !/^[0-9a-f]{24}$/.test(m.file) || !existsSync(join(dir, m.file))) return null; return { path: join(dir, m.file), mime: m.mime, name: m.fname, size: statSync(join(dir, m.file)).size }; },
     pushKey: () => keys().public,
