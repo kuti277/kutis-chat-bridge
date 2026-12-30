@@ -190,6 +190,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     'GET groups': () => bad(async () => { const have = new Set(db.all('SELECT wa FROM links WHERE space IS NOT NULL UNION SELECT grp FROM relay').map((r) => r.wa)); return (await wa.groups()).filter((g) => !have.has(g.id)).sort((a, b) => a.name.localeCompare(b.name, 'he')); }),
     'POST chats/open': (b) => bad(async () => {
       if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל');
+      if (b.newGroup != null) return bridge.createGroup(String(b.newGroup));
       if (b.group) { const g = (await wa.groups()).find((x) => x.id === b.group); if (!g) throw new Error('הקבוצה לא נמצאה'); return bridge.open(g.id, g.name, true); }
       const d = phoneOf(b.phone); if (!d) throw new Error('מספר הטלפון לא תקין');
       const jid = await wa.lookup(d); if (!jid) throw new Error('למספר הזה אין וואטסאפ');

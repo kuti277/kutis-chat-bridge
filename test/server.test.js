@@ -130,3 +130,14 @@ test('mail from the screen: the box is checked before it is saved, its password 
     assert.equal((await post(`${s.url}/api/mail/forget`, {})).status, 200); assert.equal((await json(await fetch(`${s.url}/api/state`))).mail, null);
   } finally { await s.close(); await m.close(); }
 });
+test('a new group by its name from the screen needs a name and the regular phone, and then opens with its space', async () => {
+  const wa = fakeWa(); wa.numbers = ['972507777777'];
+  const s = await boot({ waFactory: () => wa }), j = async (b) => { const r = await post(`${s.url}/api/chats/open`, b); return { status: r.status, ...(await r.json()) }; };
+  try {
+    s.db.set('g_client', { id: 'c', secret: 's' }); s.db.set('g_token', 'r'); s.db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'א' });
+    const none = await j({ newGroup: ' ' }); assert.equal(none.status, 400); assert.match(none.error, /חסר שם/); assert.match((await j({ newGroup: 'צוות' })).error, /המספר הרגיל/); assert.equal(wa.opened, undefined);
+    assert.equal((await post(`${s.url}/api/settings`, { relayPhone: '050-7777777' })).status, 200);
+    const made = await j({ newGroup: 'צוות' }); assert.equal(made.status, 200); assert.equal(made.name, 'צוות'); assert.deepEqual(wa.opened, [{ name: 'צוות', phone: '972507777777' }]);
+    const chats = await (await fetch(`${s.url}/api/chats`)).json(); assert.equal(chats.length, 1); assert.equal(chats[0].name, 'צוות'); assert.ok(chats[0].uri);
+  } finally { await s.close(); }
+});

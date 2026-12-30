@@ -681,6 +681,14 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     async idle() { while (running.size) await Promise.allSettled([...running.values()]); },
     problem: () => problem,
     async open(id, name, isGroup) { let l = ensure(id, name, isGroup); if (!l.on_) this.toggle(id, true); if (!l.space) l = await openSpace(link(id)); return l; },
+    /** A new WhatsApp group by its name, from the admin screen. WhatsApp opens no group without a second member, so the owner's regular phone is put in it. It gets its space at once. */
+    async createGroup(name) {
+      const n = cleanName(name); if (!n) throw new Error('חסר שם לקבוצה');
+      if (!settings().relayPhone) throw new Error('קודם שומרים בהגדרות את "המספר הרגיל שלי". וואטסאפ לא פותח קבוצה בלי משתתף נוסף, והמספר הזה מצורף אליה');
+      if (db.one('SELECT 1 FROM links WHERE name=? AND is_group=1', n)) throw new Error('כבר יש קבוצה בשם הזה');
+      let id; try { id = await newGroup(n, (x) => { ensure(x, n, true); db.run('UPDATE links SET made=1, hist=1 WHERE wa=?', x); }); } catch (e) { if (e.early) throw new Error('אפשר לפתוח קבוצה אחת בדקה, ועד 30 ביום. לנסות שוב בעוד רגע'); throw e; }
+      return this.open(id, n, true);
+    },
     /** A new space for a chat that has one, for example to let people from outside in. What was written moves along; the old space stays in Chat. */
     async reopen(id) {
       const l = link(id); if (!l) throw new Error('השיחה לא נמצאה'); if (!l.space) return openSpace(l);

@@ -103,6 +103,7 @@ async function chats() {
       c.open && el('label', { className: 'check', htmlFor: old.id }, old, ' לשלוח לו גם את ההודעות שכבר נכתבו, אחת אחרי השנייה'));
   };
   const phone = el('input', { dir: 'ltr', type: 'tel', placeholder: '050-0000000', 'aria-label': 'מספר טלפון' }), name = el('input', { placeholder: 'שם (לא חובה)', 'aria-label': 'שם' }), groups = el('select', { 'aria-label': 'קבוצה' }, el('option', { value: '' }, 'בחירת קבוצה'));
+  const fresh = el('input', { placeholder: 'שם של קבוצה חדשה', 'aria-label': 'שם של קבוצה חדשה', maxLength: 80 });
   const opened = async (b) => { const r = b.reopen ? await api('chats/reopen', { wa: b.reopen }) : await api('chats/open', b); toast(`נפתח מרחב: ${r.name}`); drawn = ''; draw(); };
   const search = el('input', { type: 'search', placeholder: 'חיפוש שיחה', 'aria-label': 'חיפוש שיחה', oninput: () => fill() });
   const target = el('select', { 'aria-label': 'השיחה שאליה מייבאים' }, el('option', { value: '' }, 'בחירת שיחה או קבוצה'), ...list.filter((c) => c.uri).map((c) => el('option', { value: c.wa }, `${c.name} (${c.is_group ? 'קבוצה' : 'שיחה פרטית'})`)));
@@ -136,6 +137,8 @@ async function chats() {
     el('section', { className: 'card' }, el('h2', {}, 'פתיחת מרחב בלי לחכות להודעה'),
       el('div', { className: 'row' }, el('div', { className: 'grow' }, phone), el('div', { className: 'grow' }, name), btn('פתיחה', () => opened({ phone: phone.value, name: name.value }), 'primary')),
       el('div', { className: 'row' }, el('div', { className: 'grow' }, groups), btn('פתיחה', () => { if (!groups.value) throw new Error('צריך לבחור קבוצה'); return opened({ group: groups.value }); }, 'primary')),
+      el('div', { className: 'row' }, el('div', { className: 'grow' }, fresh), btn('פתיחת קבוצה חדשה', () => { if (!fresh.value.trim()) throw new Error('צריך לכתוב שם לקבוצה'); return opened({ newGroup: fresh.value }); }, 'primary')),
+      el('p', { className: 'hint' }, 'השורה הראשונה פותחת שיחה עם מספר. השנייה פותחת מרחב לקבוצה שהמספר של הגשר כבר חבר בה. השלישית פותחת קבוצה חדשה בוואטסאפ בשם שכותבים, יחד עם המספר הרגיל שלך (זה ששמור בהגדרות), ומרחב באותו שם בצ\'אט.'),
       el('p', { className: 'hint' }, "למרחב שנפתח מגרסה 1.6.0 אפשר לצרף גם אנשים מחוץ לארגון, כמו כתובות gmail. לשיחה ותיקה לוחצים \"מרחב חדש\"."),
       el('p', { className: 'hint' }, "קבוצה חדשה שמצרפים אליה את המספר בוואטסאפ נפתחת לבד. אפשר גם לפתוח בגוגל צ'אט מרחב חדש ששמו מספר טלפון ולכתוב בו, וההודעה תישלח למספר הזה.")),
     el('section', { className: 'card' }, el('h2', {}, 'ייבוא היסטוריה לשיחה או לקבוצה'), el('p', {}, 'מספר שצורף לקבוצה לא מקבל את מה שנכתב בה קודם. מביאים את זה מטלפון שההודעות נמצאות בו:'),

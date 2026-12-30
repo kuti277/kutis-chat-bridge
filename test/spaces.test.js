@@ -63,3 +63,11 @@ test('a space that held messages before it was joined to WhatsApp sends them the
   const q = rig(), t = q.space('תכנון'); q.write(t, 'ישנה'); await q.turn(); q.later(130_000); await q.turn(); t.displayName = '050-111 2222'; q.write(t, 'חדשה'); await q.turn(); await q.turn();
   assert.deepEqual(q.wa.sent.map((x) => x.content.text), ['*אני בגוגל*\nחדשה'], 'with earlier messages switched off, only what is new passes');
 });
+test('a new group is opened by its name from the admin screen: a whatsapp group with my phone, a space of the same name, and both sides pass', async () => {
+  const r = rig(); await assert.rejects(r.b.createGroup('  '), /חסר שם/); await assert.rejects(r.b.createGroup('צוות'), /המספר הרגיל/); assert.equal(r.wa.opened, undefined);
+  r.settings.relayPhone = '972507777777'; const l = await r.b.createGroup(' צוות '); assert.deepEqual(r.wa.opened, [{ name: 'צוות', phone: '972507777777' }]); assert.equal(l.wa, '901@g.us'); assert.equal(r.g.spaces.length, 1); assert.equal(r.g.spaces[0].displayName, 'צוות'); assert.equal(l.space, r.g.spaces[0].name);
+  await assert.rejects(r.b.createGroup('צוות'), /כבר יש/); await assert.rejects(r.b.createGroup('אחרת'), /אחת בדקה/); assert.equal(r.wa.opened.length, 1);
+  r.write(r.g.spaces[0], 'מהצ\'אט'); await r.turn(); assert.deepEqual(r.wa.sent.map((x) => [x.jid, x.content.text]), [['901@g.us', '*אני בגוגל*\nמהצ\'אט']]);
+  await r.b.fromWhatsApp({ ids: ['901@g.us'], id: 'A', fromMe: false, authors: ['972507777777@s.whatsapp.net'], author: 'קותי', isGroup: true, chatName: 'צוות', at: Date.now(), raw: { key: { id: 'A', remoteJid: '901@g.us' }, message: { conversation: 'מהטלפון' } } }); await r.turn();
+  assert.equal(r.texts(r.g.spaces[0]).at(-1), '*קותי*\nמהטלפון'); r.later(130_000); await r.turn(); assert.equal(r.wa.opened.length, 1, 'the space that was opened for it starts no second group'); assert.equal(r.g.spaces.length, 1);
+});
