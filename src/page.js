@@ -101,9 +101,10 @@ export function place(selector) { const e = [...document.querySelectorAll(select
 export function composer() {
   const send = [...document.querySelectorAll('button[jsname=GBTyxb]')].find((x) => !x.closest('[data-topic-id]') && x.getBoundingClientRect().height > 0);
   const area = document.querySelector('button[jsname=ua35De]')?.closest('[jsname=ZeIRi],form') || document;
-  const bars = [...area.querySelectorAll('[role=progressbar]')].filter((e) => e.getBoundingClientRect().height > 0);
+  const inMessage = (e) => !!e.closest('[role=listitem],[data-topic-id],[data-id]'); // the picture of a video in an older message can keep turning for ever: that is not the file in the box
+  const bars = [...area.querySelectorAll('[role=progressbar]')].filter((e) => e.getBoundingClientRect().height > 0 && !inMessage(e));
   // `bars` says what each one is, for the log of an upload that did not end: its place, its value, its size. No text of a message is in it.
-  return { files: [...document.querySelectorAll('button[jsname=ua35De]')].filter((x) => !x.closest('[data-topic-id]')).length, busy: bars.length > 0, send: !!send && !send.disabled, bars: bars.slice(0, 4).map((e) => `${area === document ? 'page' : 'box'}:${e.getAttribute('aria-valuenow') ?? '-'}:${Math.round(e.getBoundingClientRect().width)}x${Math.round(e.getBoundingClientRect().height)}${e.closest('[role=listitem],[data-topic-id],[data-id]') ? ':msg' : ''}`).join(' ') };
+  return { files: [...document.querySelectorAll('button[jsname=ua35De]')].filter((x) => !x.closest('[data-topic-id]')).length, busy: bars.length > 0, send: !!send && !send.disabled, bars: bars.slice(0, 4).map((e) => `${area === document ? 'page' : 'box'}:${e.getAttribute('aria-valuenow') ?? '-'}:${Math.round(e.getBoundingClientRect().width)}x${Math.round(e.getBoundingClientRect().height)}`).join(' ') };
 }
 
 /** The name above the messages of the open space; pressing it opens the menu of the space. */

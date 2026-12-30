@@ -187,7 +187,7 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
           // so the requests that carry the file are watched too: all of them answered, the last one said it was the last (or five quiet seconds passed).
           let calm = 0, sure = 0, last = {};
           const arrived = () => ups.seen > 0 && !ups.open.size && !ups.failed && (ups.final ? Date.now() - ups.at > 1500 : Date.now() - ups.at > 5000);
-          if (!await until(async () => { const c = last = await tab.run(page.composer); calm = c.files && c.send && !c.busy ? calm + 1 : 0; sure = c.files && c.send && arrived() ? sure + 1 : 0; return calm >= 4 || sure >= 4; }, 120_000 + attachment.size / 50, 300)) {
+          if (!await until(async () => { const c = last = await tab.run(page.composer); calm = c.files && c.send && !c.busy && !ups.open.size ? calm + 1 : 0; sure = c.files && c.send && arrived() ? sure + 1 : 0; return calm >= 4 || sure >= 4; }, 120_000 + attachment.size / 50, 300)) {
             throw temporary(`העלאת הקובץ לא הסתיימה (${Math.round(attachment.size / 1e5) / 10}MB; קובץ ${last.files ? 'בתיבה' : 'לא בתיבה'}, שליחה ${last.send ? 'פתוחה' : 'סגורה'}, סימנים: ${last.bars || 'אין'}; בקשות: ${ups.seen} נשלחו, ${ups.open.size} פתוחות, ${ups.failed} נכשלו${ups.final ? ', הסתיים' : ''}; ${[...ups.paths].join(' ')})`);
           }
           if (calm < 4) db.log('info', 'צ\'אט', `קובץ נשלח לפי הבקשות ולא לפי המסך (${Math.round(attachment.size / 1e5) / 10}MB, סימנים: ${last.bars || 'אין'})`);
