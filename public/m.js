@@ -162,6 +162,8 @@ function login(setup) {
   document.body.replaceChildren(el('form', { className: 'login', onsubmit: async (e) => { e.preventDefault(); try { const r = await fetch('/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: p.value }) }); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'שגיאה'); location.reload(); } catch (x) { alert(x.message); } } },
     el('b', {}, 'הודעות הגשר'), el('label', { htmlFor: 'pw' }, 'סיסמת הגשר'), p, el('button', { className: 'send' }, 'כניסה'), el('small', {}, 'קותיס מערכות תקשורת')));
   document.body.style.display = 'grid'; p.focus();
+  // a phone that opened the screen in its browser is offered the app, when the bridge has one
+  if (/Android/i.test(navigator.userAgent) && !matchMedia('(display-mode: standalone)').matches) fetch('/health').then((r) => r.json()).then((h) => { if (h.app) document.querySelector('form.login small').before(el('a', { href: '/app.apk', className: 'getapp' }, 'הורדת האפליקציה לאנדרואיד')); }).catch(() => {});
 }
 
 $('#find').oninput = drawChats;

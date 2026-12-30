@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { createServer as createSecure } from 'node:https';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { createReadStream, createWriteStream, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -14,7 +14,7 @@ import { createGoogle } from './google.js';
 import { createGmail } from './gmail.js';
 import { createBridge } from './bridge.js';
 import { createScreen } from './screen.js';
-import { openExported, titleOfExport, sameChat } from './exported.js';
+import { openExported, peekZip, titleOfExport, sameChat } from './exported.js';
 import { createMail, validAddress } from './mail.js';
 import { createApp, SHOWN } from './app.js';
 import { cleanName, phoneOf, snippet } from './text.js';
@@ -40,6 +40,8 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   const db = openDb(join(data, 'bridge.db'));
   let settings = { ...DEFAULTS, ...db.get('settings', {}) };
   const imports = join(data, 'imports'), offered = new Map(); mkdirSync(imports, { recursive: true });
+  // the Android app of the messages screen, when its owner uploaded one: the file itself, and the mark that lets it open the screen without an address bar
+  const apk = join(data, 'phone-app.apk'), apkLinks = join(data, 'phone-app.json'), phoneApp = () => { try { const s = statSync(apk); return { size: s.size, at: Math.round(s.mtimeMs) }; } catch { return null; } };
   /** An uploaded export is kept only until its last message has passed. */
   const mailFiles = join(data, 'mailfiles'); mkdirSync(mailFiles, { recursive: true }); // what came attached to an answer by mail, until it has passed on
   const keep = (buf) => { const p = join(mailFiles, randomBytes(12).toString('hex')); writeFileSync(p, buf); return p; };
@@ -70,7 +72,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   const chosen = () => (setup && !password ? db.get('admin', null) : null), unset = () => setup && !password && !chosen();
   const correct = (p) => { const c = chosen(); return c ? same(hash(p, c.salt), c.hash) : !!password && same(p, password); };
   const signedIn = (req) => { if (!password && !setup) return true; const exp = tokens.get(digest(cookie(req))); return !!exp && exp > Date.now(); };
-  const isUpload = (req) => req.method === 'POST' && ['/api/chats/export', '/api/app/upload'].includes(req.url.split('?')[0]);
+  const isUpload = (req) => req.method === 'POST' && ['/api/chats/export', '/api/app/upload', '/api/phoneapp'].includes(req.url.split('?')[0]);
   function guard(req) {
     const name = (req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
     if (local && (!LOOPBACK.has(name) || req.headers['x-forwarded-for'])) throw new Fail(403, 'מסך הניהול נפתח רק מהמחשב הזה');
@@ -85,6 +87,17 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     for await (const c of req) { n += c.length; if (n > 200_000) throw new Fail(413, 'הבקשה גדולה מדי'); chunks.push(c); }
     if (!n) return {};
     try { return JSON.parse(Buffer.concat(chunks)) || {}; } catch { throw new Fail(400, 'JSON לא תקין'); }
+  }
+  /** The Android app, as its owner built it. What is not an app is refused; the mark of its key comes from inside the file. */
+  async function takeApp(req) {
+    const tmp = `${apk}.new`, MAX = 60 * 1024 * 1024; if (Number(req.headers['content-length'] || 0) > MAX) throw new Fail(413, 'הקובץ גדול מדי');
+    try {
+      let n = 0; await pipeline(req, async function* (from) { for await (const c of from) { n += c.length; if (n > MAX) throw new Fail(413, 'הקובץ גדול מדי'); yield c; } }, createWriteStream(tmp));
+      const z = await peekZip(tmp, 'assetlinks.json').catch(() => null); if (!z || !z.names.has('AndroidManifest.xml') || !z.names.has('classes.dex')) throw new Fail(400, 'זה לא קובץ של אפליקציית אנדרואיד (APK)');
+      let links = null; try { const j = JSON.parse(z.data); if (Array.isArray(j) && j.every((x) => x?.target?.namespace === 'android_app')) links = j; } catch { /* an app without the mark still installs, only with an address bar */ }
+      if (links) writeFileSync(apkLinks, JSON.stringify(links)); else rmSync(apkLinks, { force: true });
+      renameSync(tmp, apk); db.log('info', 'אפליקציה לטלפון', `הועלה קובץ של ${Math.round(n / 1024)}KB`); return { ...phoneApp(), links: !!links };
+    } catch (e) { rmSync(tmp, { force: true }); throw e; }
   }
   /** The file of "Export chat". It is read and described here, and passes to the space only after the user agrees. */
   async function upload(req, id) {
@@ -145,7 +158,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   const chatRows = () => db.all('SELECT l.wa, l.name, l.is_group, l.on_, l.uri, l.last_at, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM jobs j WHERE j.wa=l.wa AND j.done=0) waiting FROM links l ORDER BY l.last_at DESC LIMIT 500').map((c) => ({ ...c, uri: /^https:\/\//.test(c.uri || '') ? c.uri : '' }));
   const api = {
     'GET state': () => ({
-      wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: window(), screen: !local }, settings, mail: mail.status(), phones: app.phones(), problem: bridge.problem(), password: !!password || setup, local, version: VERSION,
+      wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: window(), screen: !local }, settings, mail: mail.status(), phones: app.phones(), problem: bridge.problem(), password: !!password || setup, local, version: VERSION, phoneApp: phoneApp(),
       past: db.one("SELECT COUNT(*) n FROM jobs WHERE done=0 AND dir='hist'").n, pastSaved: db.one('SELECT COUNT(*) n FROM past').n,
       waiting: db.one('SELECT COUNT(*) n FROM jobs WHERE done=0').n, chats: db.one('SELECT COUNT(*) n FROM links WHERE space IS NOT NULL').n,
       today: Object.fromEntries(db.all('SELECT dir, COUNT(*) n FROM jobs WHERE done=1 AND error IS NULL AND at>? GROUP BY dir', new Date().setHours(0, 0, 0, 0)).map((r) => [r.dir, r.n])),
@@ -180,6 +193,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     'POST google/finish': (b) => bad(async () => { let u; try { u = new URL(String(b.url || '').trim()); } catch { throw new Error('צריך להדביק את הכתובת המלאה משורת הכתובת'); } return { email: await official.finish(u.searchParams) }; }),
     'POST google/disconnect': async () => { await gc.disconnect(); return gc.status(); },
     'GET app/chats': () => ({ chats: app.chats(), me: settings.myName || wa.myName() || '', push: app.pushKey(), ready: wa.ready() && gc.ready(), mail: mail.status()?.user || '', version: VERSION }),
+    'POST phoneapp/remove': () => { rmSync(apk, { force: true }); rmSync(apkLinks, { force: true }); return {}; },
     'POST app/mail': (b) => bad(() => {
       const to = String(b.to || '').trim().toLowerCase(); if (!validAddress(to)) throw new Error('כתובת המייל לא תקינה'); if (!mail.configured()) throw new Error(NO_BOX); if (to === mail.status().user) throw new Error('זו הכתובת של הגשר עצמו');
       return { wa: app.mailStart(to, String(b.name || '').replace(/[\r\n<>"]+/g, ' ').trim().slice(0, 80), String(b.subject || '').replace(/\s+/g, ' ').trim().slice(0, 200)) };
@@ -242,8 +256,15 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   async function route(req, res, door) {
     const u = new URL(req.url, 'http://x'), path = u.pathname;
     const send = (status, value, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(value)); };
-    if (path === '/health') return send(200, { ok: true });
+    if (path === '/health') return send(200, { ok: true, app: !!phoneApp() });
     guard(req);
+    // the app and its mark are for anyone to fetch, a phone that is not signed in and the browser that checks the app
+    if (req.method === 'GET' && path === '/.well-known/assetlinks.json') { let j; try { j = readFileSync(apkLinks); } catch { throw new Fail(404, 'לא נמצא'); } res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' }); return res.end(j); }
+    if (req.method === 'GET' && path === '/app.apk') {
+      const f = phoneApp(); if (!f) throw new Fail(404, 'לא נמצא');
+      res.writeHead(200, { 'content-type': 'application/vnd.android.package-archive', 'content-length': f.size, 'content-disposition': 'attachment; filename="kutis-messages.apk"', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' });
+      return createReadStream(apk).on('error', () => res.destroy()).pipe(res);
+    }
     if (door && !(DOOR.has(path) || path === '/api/login' || path.startsWith('/api/app/'))) { if (path === '/') { res.writeHead(302, { location: '/m' }); return res.end(); } throw new Fail(404, 'לא נמצא'); }
     if (path === '/' && u.searchParams.has('state')) { // back from Google's consent screen
       let q = ''; try { await official.finish(u.searchParams); } catch (e) { q = `?error=${encodeURIComponent(e.message)}`; }
@@ -267,7 +288,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     }
     if (path.startsWith('/api/')) {
       if (!signedIn(req)) return send(401, { error: 'צריך להיכנס', setup: unset() });
-      if (isUpload(req)) return send(200, path === '/api/app/upload' ? await attach(req, u.searchParams) : await upload(req, u.searchParams.get('wa') || ''));
+      if (isUpload(req)) return send(200, path === '/api/app/upload' ? await attach(req, u.searchParams) : path === '/api/phoneapp' ? await takeApp(req) : await upload(req, u.searchParams.get('wa') || ''));
       if (req.method === 'GET' && path === '/api/app/file') return hand(req, res, u.searchParams.get('id'));
       if (req.method === 'GET' && path === '/api/app/events') return follow(req, res);
       const fn = api[`${req.method} ${path.slice(5)}`]; if (!fn) throw new Fail(404, 'לא נמצא');

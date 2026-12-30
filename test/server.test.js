@@ -206,3 +206,26 @@ test('a conversation by mail in the messages screen: a letter comes in, an answe
     await post(`${s.url}/api/app/mail`, { to: 'bad@example.com', subject: 'x' }); const no = await send({ wa: 'mail:bad@example.com', text: 'לא יוצא' }); assert.equal(no.status, 400); assert.equal(no.error, 'שרת המייל סירב'); assert.equal((await get('app/messages?wa=mail%3Abad%40example.com')).length, 0, 'what did not leave is not shown as sent');
   } finally { await s.close(); }
 });
+test('the Android app: its owner uploads it, anyone fetches it and its mark at both doors, and what is not an app is refused', async () => {
+  const s = await boot({ host: '0.0.0.0', password: 'long-enough-pw', appPort: 0 }), door = `http://127.0.0.1:${s.appPort}`;
+  const links = [{ relation: ['delegate_permission/common.handle_all_urls'], target: { namespace: 'android_app', package_name: 'il.kutis.chatbridge', sha256_cert_fingerprints: ['AA:BB'] } }];
+  const apk = zip([['AndroidManifest.xml', 'x'], ['classes.dex', 'dex'], ['assets/assetlinks.json', JSON.stringify(links)]]);
+  const up = (body, cookie, at = s.url) => fetch(`${at}/api/phoneapp`, { method: 'POST', headers: { 'content-type': 'application/octet-stream', ...(cookie ? { cookie } : {}) }, body });
+  try {
+    for (const u of [s.url, door]) { assert.equal((await fetch(`${u}/app.apk`)).status, 404); assert.equal((await fetch(`${u}/.well-known/assetlinks.json`)).status, 404); assert.equal((await (await fetch(`${u}/health`)).json()).app, false); }
+    assert.equal((await up(apk)).status, 401);
+    const cookie = (await post(`${s.url}/api/login`, { password: 'long-enough-pw' })).headers.get('set-cookie').split(';')[0];
+    assert.equal((await up(apk, cookie, door)).status, 404, 'not through the open door');
+    const bad = await up(zip([['notes.txt', 'x']]), cookie); assert.equal(bad.status, 400); assert.match((await bad.json()).error, /APK/); assert.equal((await up(Buffer.from('not a zip at all, only some text'), cookie)).status, 400);
+    assert.equal((await fetch(`${s.url}/app.apk`)).status, 404, 'a refused file leaves nothing behind');
+    const ok = await up(apk, cookie); assert.equal(ok.status, 200); const told = await ok.json(); assert.deepEqual([told.size, told.links], [apk.length, true]);
+    for (const u of [s.url, door]) {
+      const f = await fetch(`${u}/app.apk`); assert.equal(f.status, 200); assert.equal(f.headers.get('content-type'), 'application/vnd.android.package-archive'); assert.deepEqual(Buffer.from(await f.arrayBuffer()), apk);
+      assert.deepEqual(await (await fetch(`${u}/.well-known/assetlinks.json`)).json(), links); assert.equal((await (await fetch(`${u}/health`)).json()).app, true);
+    }
+    assert.equal((await (await fetch(`${s.url}/api/state`, { headers: { cookie } })).json()).phoneApp.size, apk.length);
+    const bare = zip([['AndroidManifest.xml', 'x'], ['classes.dex', 'dex']]); assert.equal((await (await up(bare, cookie)).json()).links, false); // an app without the mark takes the old mark away
+    assert.equal((await fetch(`${door}/.well-known/assetlinks.json`)).status, 404); assert.equal((await fetch(`${door}/app.apk`)).status, 200);
+    assert.equal((await post(`${s.url}/api/phoneapp/remove`, {}, { cookie })).status, 200); assert.equal((await fetch(`${door}/app.apk`)).status, 404);
+  } finally { await s.close(); }
+});

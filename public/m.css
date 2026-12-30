@@ -9,6 +9,7 @@ button,input,textarea{font:inherit;color:inherit}button{cursor:pointer}button:di
 .icon{background:none;border:0;font-size:20px;min-width:44px;min-height:44px;border-radius:8px;color:inherit}.bar .icon{font-size:15px;border:1px solid #ffffff55;padding:0 10px}
 .note{margin:0;padding:8px 14px;background:#fdf1dd;font-size:14px}
 .find{padding:8px 10px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center}.find button{flex:none;border:1px solid var(--line);background:#fff;border-radius:18px;padding:7px 12px;min-height:38px;color:var(--navy);font-weight:600}
+.getapp{display:block;text-align:center;padding:10px;border:1px solid var(--line);border-radius:10px;color:var(--navy);font-weight:600;text-decoration:none}
 .veil{position:fixed;inset:0;background:rgba(21,38,58,.5);display:grid;place-items:center;padding:12px;z-index:30;overflow:auto}
 .find input{flex:1;min-width:0;width:100%;border:1px solid var(--line);border-radius:18px;padding:7px 14px;background:var(--bg)}
 #chats{flex:1;overflow-y:auto}

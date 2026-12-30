@@ -41,6 +41,10 @@ async function unpack(f, e, max) {
 export async function readExported(path, name) {
   const f = await open(path); try { const e = (await entries(f, (await f.stat()).size)).get(name); if (!e) throw broken(); return await unpack(f, e, MAX_CHAT); } finally { await f.close(); }
 }
+/** What a zip holds, by the bare name of each file, and one small file out of it when asked. */
+export async function peekZip(path, want) {
+  const f = await open(path); try { const all = await entries(f, (await f.stat()).size), e = want && all.get(want); return { names: new Set(all.keys()), data: e ? await unpack(f, e, 65_536) : null }; } finally { await f.close(); }
+}
 /** Everything that was said in an export, oldest first. */
 export async function openExported(path) {
   const f = await open(path);

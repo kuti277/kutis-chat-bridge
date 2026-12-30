@@ -194,12 +194,26 @@ function settings() {
       line('relay', 'לפתוח קבוצות', 'קבוצה נפתחת כשמגיעה הודעה חדשה, לכל היותר אחת בדקה ו-30 ביום'), line('relayGroups', 'גם לקבוצות', 'לפתוח כך גם לקבוצות שהמספר של הגשר חבר בהן'),
       line('chatGroups', "קבוצה למרחב שאני פותח בצ'אט", "פותחים מרחב חדש בגוגל צ'אט וכותבים בו, ונפתחת לו קבוצה בוואטסאפ באותו שם. פועל אחרי ששומרים את המספר הרגיל"),
       el('p', { className: 'hint' }, 'לפני שמדליקים, שומרים בטלפון הרגיל את המספר של הגשר באנשי הקשר. אחרת וואטסאפ עלולה לא לצרף אותך, ואז יישלח אליך קישור הצטרפות. פתיחה של הרבה קבוצות מעלה את הסיכוי שהמספר של הגשר ייחסם. כל מי שתצרף לקבוצה כזאת יוכל לענות בשם המספר.')),
-    mailbox(),
+    mailbox(), phoneApp(),
     el('section', { className: 'card' }, el('h2', {}, 'תיוג אנשים'), el('p', {}, "כותבים @ ואחריו את השם כפי שהוא מופיע בשיחה, למשל ‎@דנה כהן. אפשר גם שם פרטי, אם יש רק אחד כזה."), el('ul', {}, el('li', {}, "מהצ'אט: מתייג משתתף בקבוצת הוואטסאפ, גם לפי מספר טלפון."), el('li', {}, "מוואטסאפ: מתייג בצ'אט מי שכבר כתב באותו מרחב."), el('li', {}, 'ממייל: תשובה עם @ ושם מתייגת בוואטסאפ ובצ\'אט באותה דרך.'), el('li', {}, 'מי שמצורף במייל ומתייגים אותו בשם שנרשם לו, מקבל את ההודעה עם סימון שתייגו אותו.'))),
     !mine && el('section', { className: 'card' }, el('div', { className: 'cardhead' }, el('h2', {}, 'התראות לחשבון המחובר עצמו'), g.robot && el('span', { className: 'tag ok' }, 'פעיל')),
       el('p', {}, "גוגל לא מתריעה על הודעות שהחשבון שלך שולח, והגשר כותב בשמו. מי שמקבל את ההודעות בחשבון אחר יקבל התראות כרגיל. כדי לקבל התראות גם בחשבון המחובר, מעלים מפתח JSON של Service account מאותו פרויקט, וההודעות יגיעו מהאפליקציה."),
       el('p', { className: 'hint' }, 'חל על מרחבים חדשים שאין בהם משתתפים מחוץ לארגון.'),
       el('div', { className: 'row' }, robot, btn('העלאת מפתח', async () => { await api('google/robot', { text: await pickFile(robot) }); toast('המפתח נשמר'); await refresh(true); }), g.robot && btn('הסרה', async () => { await api('google/robot', { text: '' }); await refresh(true); })))];
+}
+/** The Android app of the messages screen: its owner builds it for the address of this bridge, and uploads it here so a phone can fetch it. */
+function phoneApp() {
+  const a = state.phoneApp, file = el('input', { type: 'file', accept: '.apk,application/vnd.android.package-archive', 'aria-label': 'קובץ האפליקציה (APK)' });
+  const up = async () => {
+    const f = file.files[0]; if (!f) throw new Error('צריך לבחור קובץ');
+    let r; try { r = await fetch('/api/phoneapp', { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: f }); } catch { throw new Error('הקובץ לא עלה. צריך לנסות שוב'); }
+    const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'הקובץ לא עלה'); toast('האפליקציה נשמרה'); await refresh(true);
+  };
+  return el('section', { className: 'card' }, el('div', { className: 'cardhead' }, el('h2', {}, 'אפליקציה לטלפון (אנדרואיד)'), a && el('span', { className: 'tag ok' }, 'מוכנה להורדה')),
+    el('p', {}, 'קובץ ההתקנה של מסך ההודעות. אחרי שמעלים אותו לכאן, מורידים אותו בטלפון מהקישור שבמסך הכניסה של מסך ההודעות, או מהכתובת של המסך עם ‎/app.apk במקום ‎/m.'),
+    a && el('p', { className: 'hint' }, `הקובץ שנמצא כאן: ${Math.max(1, Math.round(a.size / 1024))}KB, מ-${when(a.at)}. `, link('/app.apk', 'הורדה')),
+    el('div', { className: 'row' }, file, btn(a ? 'החלפת הקובץ' : 'העלאה', up, 'primary'), a && btn('הסרה', async () => { if (!confirm('להסיר את קובץ האפליקציה מהגשר?\nמי שכבר התקין אותה ימשיך להשתמש בה, אבל היא תיפתח עם שורת כתובת.')) return; await api('phoneapp/remove', {}); await refresh(true); })),
+    el('p', { className: 'hint' }, 'הקובץ נבנה לכתובת של הגשר הזה. איך בונים אותו כתוב ב-README, תחת "אפליקציית אנדרואיד".'));
 }
 /** The mailbox the bridge writes from and reads answers in. The password goes straight from this form to the bridge and is never shown again. */
 function mailbox() {
