@@ -79,10 +79,10 @@ export function parseExported(text, files = new Map()) {
     if (m > 12 || d > 31 || h > 23 || min > 59) continue;
     const cut = /^([^\n]{1,120}?):(?:\s|$)/.exec(rest); if (!cut) continue; // "someone joined" and the like have no writer
     const author = bare(cut[1]).replace(/[\u202f\u00a0]/g, ' ').replace(/^\s*~\s*/, '').trim(), body = rest.slice(cut[0].length); if (!author) continue;
-    const content = read(body, files), own = /^\s*\u200e/.test(body) && !content.file; // the notice about encryption comes first, in the name of the chat itself
+    const { key: known, ...content } = read(body, files), own = /^\s*\u200e/.test(body) && !content.file; // the notice about encryption comes first, in the name of the chat itself
     if (own && system === null) system = author; else system ??= '';
     if ((own && author === system) || !(content.text || content.file)) continue;
-    const at = moment(y, m, d, h, min, sec), key = exportId(at, content.text || content.file?.label), again = seen.get(key) || 0; seen.set(key, again + 1);
+    const at = moment(y, m, d, h, min, sec), key = exportId(at, known || content.text || content.file?.label), again = seen.get(key) || 0; seen.set(key, again + 1);
     out.push({ id: again ? `${key}-${again}` : key, at, author, ...content });
   }
   return Object.defineProperty(out, 'chat', { value: system || '' }); // an iPhone writes its first line in the name of the chat; kept beside the list, not as one of its messages
@@ -101,11 +101,14 @@ export function sameChat(a, b) {
 /** A message of an export has no id of its own. Its minute and its words are one, so the same file twice adds nothing. */
 export const exportId = (at, text) => `zip-${Math.floor(at / 60_000)}-${createHash('sha1').update(bare(String(text || '')).trim()).digest('hex').slice(0, 12)}`;
 
+/** WhatsApp leaves big files, mostly videos, out of an export, and writes this in their place: "<Media omitted>", "<המדיה לא נכללה>". */
+const OMITTED = /^[\u200e\u200f]?<[^<>:\n]{0,30}(?:media|omitted|מדיה)[^<>:\n]{0,30}>[ \t]*(?:\n|$)/i;
 function read(body, files) {
-  let file = null, text = body, missing = '';
+  let file = null, text = body, missing = '', gone = false, key;
   const take = (name) => { const n = bare(name).trim(), size = files.get(n); if (size === undefined) return false; const [kind, mime, label] = KINDS[n.split('.').pop().toLowerCase()] || ['document', 'application/octet-stream', 'קובץ']; file = { name: n, size, kind, mime, label }; return true; };
   const ios = /\u200e?<[^<>:\n]{2,30}:\s*([^<>\n]+\.\w{1,8})>/.exec(body), android = /^\u200e?([^\n]+?\.\w{1,8}) \([^()\n]{3,40}\)(?:\n|$)/.exec(body);
-  if (ios && (take(ios[1]) || /^\d{8}-/.test(bare(ios[1]).trim()))) { text = body.replace(ios[0], ''); if (!file) missing = ios[1]; } else if (android && (take(android[1]) || /^(IMG|VID|PTT|AUD|STK|DOC)-\d{8}-WA/.test(bare(android[1])))) { text = body.slice(android[0].length); if (!file) missing = android[1]; }
+  if (ios && (take(ios[1]) || /^\d{8}-/.test(bare(ios[1]).trim()))) { text = body.replace(ios[0], ''); if (!file) missing = ios[1]; } else if (android && (take(android[1]) || /^(IMG|VID|PTT|AUD|STK|DOC)-\d{8}-WA/.test(bare(android[1])))) { text = body.slice(android[0].length); if (!file) missing = android[1]; } else if (OMITTED.test(body)) { key = bare(body.replace(/\u200e<[^<>\n]{3,40}>\s*$/, '')).trim(); text = body.replace(OMITTED, ''); gone = true; } // key: the words this message was known by before the mark was understood
   text = bare(text.replace(/\u200e<[^<>\n]{3,40}>\s*$/, '')).trim();
-  return { text: [missing && `[${bare(missing).trim()}: לא נכלל בקובץ הייצוא]`, text].filter(Boolean).join('\n'), file };
+  // said: what was written beside a file that is not here. By it the message is found when it already passed with its file.
+  return { text: [missing && `[${bare(missing).trim()}: לא נכלל בקובץ הייצוא]`, gone && '[מדיה שלא נכללה בקובץ הייצוא]', text].filter(Boolean).join('\n'), file, ...(missing || gone ? { said: text } : {}), ...(key ? { key } : {}) };
 }

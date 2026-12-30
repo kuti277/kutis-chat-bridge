@@ -225,10 +225,11 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   function newInExport(id, list) {
     const rows = db.all("SELECT m.wa_id, m.snippet, m.at, j.dir FROM map m LEFT JOIN jobs j ON j.key='wa|'||m.wa||'|'||m.wa_id WHERE m.wa=? AND m.wa_id<>''", id), ids = new Set(rows.map((r) => r.wa_id)), words = new Map();
     for (const r of rows) if (!r.wa_id.startsWith('zip-')) words.set(r.snippet, [...(words.get(r.snippet) || []), r]);
-    const left = [];
+    const left = [], take = (rows, m) => { const i = (rows || []).findIndex((r) => (r.dir === 'hist' ? m.at <= r.at : Math.abs(r.at - m.at) < 10 * MIN)); if (i >= 0) rows.splice(i, 1); return i >= 0; };
     for (const m of list.toReversed()) {
       if (ids.has(m.id)) continue;
-      const same = words.get(snippet(m.text || m.file?.label)) || [], i = same.findIndex((r) => (r.dir === 'hist' ? m.at <= r.at : Math.abs(r.at - m.at) < 10 * MIN)); if (i >= 0) { same.splice(i, 1); continue; }
+      // a file the export left out: the message is known by its caption alone, and without one by any file of that time
+      if ('said' in m ? (m.said ? take(words.get(snippet(m.said)), m) : ['תמונה', 'GIF', 'סרטון', 'הקלטה', 'שמע', 'מדבקה', 'קובץ'].some((w) => take(words.get(w), m))) : take(words.get(snippet(m.text || m.file?.label)), m)) continue;
       if (!db.one('SELECT 1 FROM jobs WHERE key=? AND done=0', `wa|${id}|${m.id}`)) left.push(m);
     }
     return left.reverse();

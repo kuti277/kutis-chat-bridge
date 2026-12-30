@@ -160,3 +160,13 @@ test('of an export only the chosen days, writers and kinds go in, and a file tha
     j = await up(plain, A, 'export.txt'); assert.equal(j.other, undefined, 'a file that says nothing about its chat is not asked about'); await post(`${s.url}/api/chats/import`, { file: j.file, go: false });
   } finally { await s.close(); }
 });
+test('a message whose file the export left out is not passed again when it already passed with its file', async () => {
+  const s = await boot(), G = '1@g.us', at = new Date(2026, 11, 24, 1, 8).getTime(), up = (b) => fetch(`${s.url}/api/chats/export?wa=${encodeURIComponent(G)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: b }).then((r) => r.json());
+  try {
+    s.db.set('g_client', { id: 'c', secret: 's' }); s.db.set('g_token', 'r'); s.db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'א' });
+    await s.bridge.fromWhatsApp({ ids: [G], id: 'L1', fromMe: false, authors: ['9@lid'], author: 'דנה', isGroup: true, chatName: 'משפחה', at, raw: { key: { id: 'L1', remoteJid: G }, message: { conversation: 'כיתוב לסרטון' } } }); await s.bridge.idle();
+    const space = s.db.one('SELECT space FROM links WHERE wa=?', G).space; s.db.run('UPDATE map SET at=? WHERE wa=?', at, G); s.db.run('INSERT INTO map VALUES(?,?,?,?,?,?,?,?,?)', `${space}/messages/v`, G, 'V1', 0, '[]', 'סרטון', '', 0, at + 60_000);
+    const j = await up(Buffer.from('24.12.2026, 01:08 - דנה: <המדיה לא נכללה>\nכיתוב לסרטון\n24.12.2026, 01:09 - דנה: <המדיה לא נכללה>\n24.12.2026, 01:10 - דנה: <המדיה לא נכללה>\n24.12.2026, 01:11 - דנה: חדשה'));
+    assert.equal(j.count, 2, 'the caption and one file are known; a second file of that time and the new message are not'); assert.equal(j.known, 2); await post(`${s.url}/api/chats/import`, { file: j.file, go: false });
+  } finally { await s.close(); }
+});

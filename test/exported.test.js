@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zip } from './fakes.js';
-import { openExported, parseExported, readExported } from '../src/exported.js';
+import { openExported, parseExported, readExported, exportId } from '../src/exported.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'kcb-x-'));
 const iso = (l) => l.map((m) => new Date(m.at).toISOString().slice(0, 16)), J = '\u200e', N = '\u202f';
@@ -28,4 +28,9 @@ test('a zip and a bare text file are read, media comes out byte for byte, and a 
   const b = join(dir, 'b'); writeFileSync(b, text); assert.equal((await openExported(b)).length, 2);
   const c = join(dir, 'c'); writeFileSync(c, zip([['x.txt', text]]).subarray(0, 60)); await assert.rejects(openExported(c), /פגום/);
   const z = zip([['b.mp4', Buffer.alloc(5000)]]), i = z.indexOf(Buffer.from('PK\x01\x02')); z.writeUInt32LE(10, i + 24); const d = join(dir, 'd'); writeFileSync(d, z); assert.equal((await readExported(d, 'b.mp4')).length, 5000);
+});
+test('media that whatsapp left out of the export is marked, keeps its caption apart, and keeps the id it had', () => {
+  const l = parseExported('24.12.2026, 01:08 - דנה: <המדיה לא נכללה>\nכיתוב לסרטון\n24.12.2026, 01:09 - דנה: <המדיה לא נכללה>\n24.12.2026, 01:10 - Dan: <Media omitted>\n24.12.2026, 01:11 - דנה: <לא סימון>\nשורה');
+  assert.deepEqual(l.map((m) => [m.text, m.said]), [['[מדיה שלא נכללה בקובץ הייצוא]\nכיתוב לסרטון', 'כיתוב לסרטון'], ['[מדיה שלא נכללה בקובץ הייצוא]', ''], ['[מדיה שלא נכללה בקובץ הייצוא]', ''], ['<לא סימון>\nשורה', undefined]]);
+  assert.equal(l[0].id, exportId(l[0].at, '<המדיה לא נכללה>\nכיתוב לסרטון')); assert.equal(l[1].id, exportId(l[1].at, '<המדיה לא נכללה>')); assert.equal('key' in l[0], false);
 });
