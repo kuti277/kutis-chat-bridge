@@ -1,3 +1,5 @@
+import { meetView } from './meet.js';
+
 const $ = (s) => document.querySelector(s), main = $('#main');
 function el(tag, props = {}, ...kids) {
   const n = document.createElement(tag);
@@ -49,7 +51,7 @@ const flip = (checked, label, fn) => { const i = el('input', { type: 'checkbox',
 async function pickFile(input) { const f = input.files[0]; if (!f) throw new Error('צריך לבחור קובץ'); if (f.size > 100000) throw new Error('הקובץ גדול מדי'); return f.text(); }
 
 let state, view = 'home', drawn = '';
-const VIEWS = { home: 'חיבור', chats: 'שיחות', settings: 'הגדרות', log: 'יומן' };
+const VIEWS = { home: 'חיבור', chats: 'שיחות', meet: 'דפדפן', settings: 'הגדרות', log: 'יומן' };
 
 function chrome() {
   $('#nav').replaceChildren(...Object.entries(VIEWS).map(([k, t]) => el('button', { className: k === view ? 'on' : '', onclick: () => { view = k; drawn = ''; chrome(); draw(); } }, t)));
@@ -243,7 +245,7 @@ function login(setup) {
   p.focus();
 }
 async function draw() {
-  const v = view, kids = await { home, chats, settings, log }[v]();
+  const v = view, kids = await { home, chats, settings, log, meet: () => meetView({ el, api, btn, toast, flip, when, redraw: () => { drawn = ''; draw(); } }) }[v]();
   if (v === view && state) main.replaceChildren(...kids.filter(Boolean));
 }
 async function refresh(force) {

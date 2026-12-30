@@ -18,6 +18,8 @@ import { openExported, peekZip, titleOfExport, sameChat } from './exported.js';
 import { createMail, validAddress } from './mail.js';
 import { createApp, SHOWN } from './app.js';
 import { cleanName, phoneOf, snippet } from './text.js';
+import { createBrowser } from './browser.js';
+import { createMeet, shareBrowser, FLAGS } from './meet/index.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 // outside the program folder: holds the WhatsApp session and the Google sign-in, and must survive an update
@@ -49,17 +51,18 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   const tidy = () => { db.cleanup(); app.tidy(); for (const f of readdirSync(mailFiles)) if (Date.now() - statSync(join(mailFiles, f)).mtimeMs > 3 * 86_400_000) rmSync(join(mailFiles, f), { force: true }); for (const f of readdirSync(imports)) if (!offered.has(f) && !db.one("SELECT 1 FROM jobs WHERE done=0 AND dir='hist' AND payload LIKE ?", `%${f}%`)) rmSync(join(imports, f), { force: true }); };
   tidy(); const timer = setInterval(tidy, 3_600_000); timer.unref();
 
-  let bridge;
-  const wa = waFactory({ db, file: join(data, 'wa-session.db'), onMessage: (m) => bridge.fromWhatsApp(m), onGroup: (g) => bridge.fromGroup(g), onRename: (g) => bridge.renamed(g), onHistory: (h) => bridge.fromHistory(h), onOpen: () => bridge.tick() });
-  const official = createGoogle({ db, ...(googleFetch ? { fetch: googleFetch } : {}) }), gmail = gmailFactory({ db, dir: data, screen: local ? null : screen });
+  let bridge, meet;
+  const wa = waFactory({ db, file: join(data, 'wa-session.db'), onMessage: (m) => { meet.heard(m); return bridge.fromWhatsApp(m); }, onGroup: (g) => bridge.fromGroup(g), onRename: (g) => bridge.renamed(g), onHistory: (h) => bridge.fromHistory(h), onOpen: () => bridge.tick() });
+  const official = createGoogle({ db, ...(googleFetch ? { fetch: googleFetch } : {}) }), chrome = shareBrowser(createBrowser({ dir: join(data, 'google-browser'), extra: FLAGS })), gmail = gmailFactory({ db, dir: data, screen: local ? null : screen, browser: chrome }); // one Chrome for Chat and for the browser shown in Meet calls
   const window = () => gmail.status().available && (local || screen.available()); // a server needs a virtual screen for the sign-in
   // two ways into Google Chat: a separate browser signed in to any account, or the official connection of a Workspace account
   const mode = () => db.get('g_mode') || (db.get('g_token') || !window() ? 'official' : 'browser');
   const gc = new Proxy({}, { get: (_, key) => (mode() === 'browser' ? gmail : official)[key] });
   const mail = mailFactory({ db });
   bridge = createBridge({ db, wa, gc, mail, keep, hear: (l, e) => app.hear(l, e), settings: () => (mode() === 'browser' ? { ...settings, members: [] } : settings) });
+  meet = createMeet({ db, browser: chrome, ready: () => mode() === 'browser' && gmail.ready(), me: () => db.get('m_account', null)?.name || '', tell: (m, text) => wa.send(m.raw.key.remoteJid, { text }, {}), mail: (m) => mail.post(m, (e) => db.log('error', 'מייל', e.message)) });
   let reading = false; // a letter that answers no WhatsApp chat is a conversation of its own in the messages screen
-  const readMailbox = async () => { if (reading || !mail.configured() || !settings.active) return; reading = true; try { await mail.poll((m) => bridge.fromMail(m) || (m.from !== mail.status()?.user && app.mailIn(m))); } finally { reading = false; } };
+  const readMailbox = async () => { if (reading || !mail.configured() || !settings.active) return; reading = true; try { await mail.poll((m) => meet.mailed(m) || bridge.fromMail(m) || (m.from !== mail.status()?.user && app.mailIn(m))); } finally { reading = false; } };
   const mailTimer = setInterval(() => { readMailbox().catch((e) => db.log('error', 'מייל', e.message)); }, mailEvery); mailTimer.unref();
 
   /* ---------- access ---------- */
@@ -239,6 +242,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       return bridge.open(jid, cleanName(b.name) || wa.nameOf([jid]) || `+${d}`, false);
     }),
     'GET log': () => db.all('SELECT * FROM log ORDER BY id DESC LIMIT 200'),
+    ...Object.fromEntries(Object.entries(meet.api).map(([k, fn]) => [k, (b) => bad(() => fn(b))])),
   };
 
   /** What was written in the messages screen to a conversation by mail leaves as a letter, in the thread of that conversation. */
@@ -294,7 +298,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       const fn = api[`${req.method} ${path.slice(5)}`]; if (!fn) throw new Fail(404, 'לא נמצא');
       return send(200, (await fn(req.method === 'POST' ? await body(req) : Object.fromEntries(u.searchParams))) ?? {});
     }
-    const file = { '/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/icon.svg': 'icon.svg', '/m': 'm.html', '/m.js': 'm.js', '/m.css': 'm.css', '/sw.js': 'sw.js', '/manifest.json': 'manifest.json', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', ...(local ? {} : { '/screen.html': 'screen.html', '/screen.js': 'screen.js' }) }[path] || (path.startsWith('/viewer/') && !local && signedIn(req) ? screen.file(path.slice(8)) : '');
+    const file = { '/': 'index.html', '/app.js': 'app.js', '/meet.js': 'meet.js', '/style.css': 'style.css', '/icon.svg': 'icon.svg', '/m': 'm.html', '/m.js': 'm.js', '/m.css': 'm.css', '/sw.js': 'sw.js', '/manifest.json': 'manifest.json', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', ...(local ? {} : { '/screen.html': 'screen.html', '/screen.js': 'screen.js' }) }[path] || (path.startsWith('/viewer/') && !local && signedIn(req) ? screen.file(path.slice(8)) : '');
     if (!file || req.method !== 'GET') throw new Fail(404, 'לא נמצא');
     res.writeHead(200, { 'content-type': `${TYPES[extname(file)]}; charset=utf-8`, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'" });
     res.end(await readFile(resolve(root, 'public', file)));
@@ -319,12 +323,12 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     await new Promise((ok) => { side.once('error', (e) => { db.log('error', 'הדלת למסך ההודעות', e.message); side = null; ok(); }); side.listen(appPort, '127.0.0.1', ok); });
   }
   if (db.get('wa_linked')) wa.connect();
-  bridge.start();
+  bridge.start(); meet.start();
   return {
-    port: server.address().port, appPort: side ? side.address().port : null, db, bridge, gc,
+    port: server.address().port, appPort: side ? side.address().port : null, db, bridge, gc, meet,
     readMailbox,
     app,
-    async close() { clearInterval(timer); clearInterval(mailTimer); await mail.idle(); await app.idle(); server.closeAllConnections(); await new Promise((r) => { server.close(r); }); if (side) { side.closeAllConnections(); await new Promise((r) => { side.close(r); }); } await wa.stop(); await gmail.stop(); await bridge.stop(); db.close(); },
+    async close() { clearInterval(timer); clearInterval(mailTimer); await mail.idle(); await app.idle(); server.closeAllConnections(); await new Promise((r) => { server.close(r); }); if (side) { side.closeAllConnections(); await new Promise((r) => { side.close(r); }); } await wa.stop(); await meet.stop(); await gmail.stop(); await bridge.stop(); db.close(); },
   };
 }
 
