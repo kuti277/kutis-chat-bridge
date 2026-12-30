@@ -20,7 +20,7 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
   const files = join(dir, 'google-files');
   let tab = null, here = '', tail = Promise.resolve(), detail = '', starting = false, stopped = false, posted = 0, chooser = null, loadedAt = 0;
   const downloads = new Map(), seen = new Map(), behind = new Map();
-  let begun = null;
+  let begun = null, ups = null; // `ups`: the requests that carry a file to Chat while one is being attached
   const account = () => db.get('m_account', null);
   const lane = (fn) => { const p = tail.then(fn, fn); tail = p.catch(() => {}); return p; };
   const temporary = (m) => new ChatError(m, { status: 0 });
@@ -28,6 +28,15 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
   browser.on((e) => {
     if (e.method === 'closed') { tab = null; here = ''; } else if (e.method === 'Page.fileChooserOpened') chooser = e.params.backendNodeId;
     else if (e.method === 'Network.responseReceived' && /\/api\/create_(topic|message)/.test(e.params.response.url) && e.params.response.status === 200) posted++;
+    else if (ups && e.method === 'Network.requestWillBeSent' && /^(POST|PUT)$/.test(e.params.request.method)) {
+      let u; try { u = new URL(e.params.request.url); } catch { return; }
+      const where = `${u.host}${u.pathname}`.slice(0, 80); if (ups.paths.size < 8) ups.paths.add(where);
+      if (/upload/i.test(where)) { ups.open.add(e.params.requestId); ups.seen++; ups.at = Date.now(); }
+    } else if (ups && e.method === 'Network.responseReceived' && ups.open.has(e.params.requestId)) {
+      const h = Object.fromEntries(Object.entries(e.params.response.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+      if (e.params.response.status >= 400) ups.failed++; else if (/final/i.test(h['x-goog-upload-status'] || '')) ups.final = true;
+      ups.at = Date.now();
+    } else if (ups && (e.method === 'Network.loadingFinished' || e.method === 'Network.loadingFailed') && ups.open.delete(e.params.requestId)) { if (e.method === 'Network.loadingFailed') ups.failed++; ups.at = Date.now(); }
     else if (e.method === 'Browser.downloadWillBegin') { begun = e.params.guid; downloads.set(e.params.guid, { name: e.params.suggestedFilename, state: 'inProgress', total: 0 }); } else if (e.method === 'Browser.downloadProgress') { const d = downloads.get(e.params.guid); if (d) { d.state = e.params.state; d.total = e.params.totalBytes; } }
   });
   async function until(fn, ms, step = 150) { const end = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) return null; await wait(step); } }
@@ -170,16 +179,23 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
         if (!await tab.run(page.clearBox)) throw temporary('תיבת הכתיבה לא נמצאה');
         await type(space, text, sign);
         if (attachment) {
-          chooser = null; const p = await tab.run(page.place, page.ATTACH); if (!p) throw temporary('כפתור הקובץ לא נמצא'); await click(p);
+          chooser = null; ups = { open: new Set(), paths: new Set(), seen: 0, failed: 0, final: false, at: 0 }; const p = await tab.run(page.place, page.ATTACH); if (!p) throw temporary('כפתור הקובץ לא נמצא'); await click(p);
           if (!await until(() => chooser, 6000)) throw temporary('חלון בחירת הקובץ לא נפתח');
           await tab.cmd('DOM.setFileInputFiles', { files: [attachment.path], backendNodeId: chooser });
           if (!await until(async () => (await tab.run(page.composer)).files, 15_000)) throw new ChatError('גוגל צ\'אט לא קיבל את הקובץ', { status: 400, permanent: true });
-          let calm = 0; if (!await until(async () => { const c = await tab.run(page.composer); calm = c.files && c.send && !c.busy ? calm + 1 : 0; return calm >= 4; }, 120_000 + attachment.size / 50, 300)) throw temporary('העלאת הקובץ לא הסתיימה');
+          // The file has arrived when the box shows nothing turning any more. A video keeps a turning mark on its picture long after it has arrived,
+          // so the requests that carry the file are watched too: all of them answered, the last one said it was the last (or five quiet seconds passed).
+          let calm = 0, sure = 0, last = {};
+          const arrived = () => ups.seen > 0 && !ups.open.size && !ups.failed && (ups.final ? Date.now() - ups.at > 1500 : Date.now() - ups.at > 5000);
+          if (!await until(async () => { const c = last = await tab.run(page.composer); calm = c.files && c.send && !c.busy ? calm + 1 : 0; sure = c.files && c.send && arrived() ? sure + 1 : 0; return calm >= 4 || sure >= 4; }, 120_000 + attachment.size / 50, 300)) {
+            throw temporary(`העלאת הקובץ לא הסתיימה (${Math.round(attachment.size / 1e5) / 10}MB; קובץ ${last.files ? 'בתיבה' : 'לא בתיבה'}, שליחה ${last.send ? 'פתוחה' : 'סגורה'}, סימנים: ${last.bars || 'אין'}; בקשות: ${ups.seen} נשלחו, ${ups.open.size} פתוחות, ${ups.failed} נכשלו${ups.final ? ', הסתיים' : ''}; ${[...ups.paths].join(' ')})`);
+          }
+          if (calm < 4) db.log('info', 'צ\'אט', `קובץ נשלח לפי הבקשות ולא לפי המסך (${Math.round(attachment.size / 1e5) / 10}MB, סימנים: ${last.bars || 'אין'})`);
         } else await wait(500); // Chat turns *name* into bold just after it is typed
         const before = posted; const b = await tab.run(page.place, page.SEND); if (!b) throw temporary('כפתור השליחה לא נמצא'); await click(b);
         const m = await until(async () => (posted > before ? found(await list()) : null), 30_000, 200); if (!m) throw temporary('ההודעה לא נשלחה');
         return result(m);
-      } finally { if (attachment) await rm(attachment.folder, { recursive: true, force: true }).catch(() => {}); }
+      } finally { ups = null; if (attachment) await rm(attachment.folder, { recursive: true, force: true }).catch(() => {}); }
     }),
     /** The page has no safe way to change an old message, so a correction is written as a new one. */
     async patch(name, text) { await this.post(name.split('/messages')[0], { id: `${OWN_ID}edit-${name}-${text}`, text: `✏️ ${text}` }); },
