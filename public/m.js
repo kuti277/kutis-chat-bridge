@@ -1,0 +1,174 @@
+// The messages screen: the chats of the bridge, what was said in each, and a place to write.
+// Everything a person wrote is put on the page as text, never as markup.
+const $ = (s) => document.querySelector(s);
+function el(tag, props = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) { if (v == null || v === false) continue; if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else if (k in n) n[k] = v; else n.setAttribute(k, v); }
+  n.append(...kids.flat().filter((x) => x != null && x !== false)); return n;
+}
+let toastTimer;
+function toast(text, bad) { const t = $('#toast'); t.textContent = text; t.className = bad ? 'bad' : ''; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, bad ? 8000 : 3000); }
+async function api(path, body) {
+  let r; try { r = await fetch(`/api/${path}`, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); } catch { throw new Error('אין חיבור לגשר'); }
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401) { login(j.setup); throw new Error('צריך להיכנס'); }
+  if (!r.ok) throw new Error(j.error || 'שגיאה'); return j;
+}
+const act = (fn) => async (e) => { try { await fn(e); } catch (x) { if (x.message !== 'צריך להיכנס') toast(x.message, true); } };
+const hour = (ms) => new Date(ms).toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' });
+const dayOf = (ms) => { const d = new Date(ms), t = new Date(); if (d.toDateString() === t.toDateString()) return 'היום'; t.setDate(t.getDate() - 1); if (d.toDateString() === t.toDateString()) return 'אתמול'; return d.toLocaleDateString('he-IL', { day: 'numeric', month: 'numeric', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' }); };
+const short = (ms) => (ms ? (new Date(ms).toDateString() === new Date().toDateString() ? hour(ms) : dayOf(ms)) : '');
+const sizeOf = (n) => (n > 1048576 ? `${(n / 1048576).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1024))}KB`);
+const EMOJI = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+let chats = [], me = '', now = '', list = [], reply = null, picked = [], openFor = 0, loaded = false, signedOut = false, pushKey = '', belled = false, pinned = true; // pinned: the reader is at the newest message, so the screen stays there as pictures load
+
+/** Words with links that can be pressed and *bold* shown as bold. */
+function rich(text) {
+  const out = [];
+  for (const part of String(text || '').split(/(https?:\/\/[^\s<>"']+|\*[^*\n]+\*)/g)) {
+    if (/^https?:\/\//.test(part)) out.push(el('a', { href: part, target: '_blank', rel: 'noopener noreferrer' }, part));
+    else if (/^\*[^*\n]+\*$/.test(part)) out.push(el('b', {}, part.slice(1, -1)));
+    else if (part) out.push(part);
+  }
+  return out;
+}
+function media(m) {
+  const f = m.file; if (!f) return null;
+  if (!f.here) return el('div', { className: 'q' }, `📎 ${f.name || 'קובץ'} (כבר לא שמור כאן)`);
+  const src = `/api/app/file?id=${m.id}`;
+  if (f.shown && f.mime.startsWith('image/')) return el('a', { href: src, target: '_blank', rel: 'noopener' }, el('img', { src, alt: f.name || 'תמונה', onload: toEnd }));
+  if (f.shown && f.mime.startsWith('video/')) return el('video', { src, controls: true, preload: 'metadata', playsInline: true, onloadedmetadata: toEnd });
+  if (f.shown && f.mime.startsWith('audio/')) return el('audio', { src, controls: true, preload: 'none' });
+  return el('a', { className: 'filelink', href: src, download: f.name || 'file' }, `📎 ${f.name || 'קובץ'} · ${sizeOf(f.size || 0)}`);
+}
+function toEnd() { if (pinned) { const f = $('#feed'); f.scrollTop = f.scrollHeight; } }
+function bubble(m, group) {
+  const open = openFor === m.id;
+  const b = el('button', { type: 'button', className: `msg${m.mine ? ' mine' : ''}`, 'aria-expanded': String(open), onclick: (e) => { if (e.target.closest('a,video,audio')) return; openFor = open ? 0 : m.id; draw(false); } },
+    !m.mine && group && m.author && el('div', { className: 'who' }, m.author),
+    m.mine && m.author && m.author !== me && el('div', { className: 'who' }, m.author),
+    m.quote && el('div', { className: 'q' }, m.quote.author ? `${m.quote.author}: ${m.quote.text}` : m.quote.text),
+    media(m), m.text && el('div', { className: 'body', dir: 'auto' }, rich(m.text)),
+    el('div', { className: 'meta' }, ...m.reacts.map((r) => el('span', { className: 're', title: r.name }, r.text)), m.edited && 'נערך', el('time', {}, hour(m.at))));
+  if (!open) return [b];
+  return [b, el('div', { className: `acts${m.mine ? ' mine' : ''}` },
+    el('button', { type: 'button', className: 'txt', onclick: () => { reply = m; openFor = 0; draw(false); showReply(); $('#text').focus(); } }, 'תגובה'),
+    ...EMOJI.map((x) => el('button', { type: 'button', 'aria-label': `תגובה ${x}`, onclick: act(async () => { openFor = 0; draw(false); await api('app/react', { wa: now, key: m.key, text: x }); }) }, x)),
+    m.text && el('button', { type: 'button', className: 'txt', onclick: act(async () => { await navigator.clipboard.writeText(m.text); openFor = 0; draw(false); toast('הועתק'); }) }, 'העתקה'))];
+}
+function showReply() { const r = $('#reply'); r.hidden = !reply; if (reply) r.firstElementChild.textContent = `בתגובה אל ${reply.mine ? 'עצמך' : reply.author || 'הודעה'}: ${reply.text || reply.file?.name || ''}`; }
+function showPicked() { const p = $('#picked'); p.hidden = !picked.length; p.replaceChildren(el('span', {}, picked.map((f) => f.name).join(', ')), el('button', { type: 'button', className: 'icon', 'aria-label': 'הסרת הקבצים', onclick: () => { picked = []; showPicked(); } }, '×')); }
+
+function drawChats() {
+  const q = $('#find').value.trim(), shown = chats.filter((c) => c.name.includes(q)), unread = chats.reduce((n, c) => n + c.unread, 0);
+  document.title = unread ? `(${unread}) הודעות הגשר` : 'הודעות הגשר'; navigator.setAppBadge?.(unread).catch(() => {});
+  $('#chats').replaceChildren(...(shown.length ? shown.map((c) => el('button', { type: 'button', role: 'listitem', className: `chat${c.wa === now ? ' on' : ''}`, onclick: () => go(c.wa) },
+    el('div', {}, el('b', { dir: 'auto' }, c.name), el('span', { dir: 'auto' }, c.last || (c.group ? 'קבוצה' : 'שיחה'))), el('time', {}, short(c.at)), c.unread > 0 && el('span', { className: 'dot', 'aria-label': `${c.unread} שלא נקראו` }, String(c.unread)))) : [el('p', { className: 'empty' }, chats.length ? 'אין שיחה בשם הזה' : loaded ? 'עוד אין שיחות. הן מופיעות כאן כשעוברת בהן הודעה.' : 'טוען…')]));
+}
+function draw(stick = true) {
+  const feed = $('#feed'), c = chats.find((x) => x.wa === now), atEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80, kids = [];
+  $('#title').textContent = c?.name || '';
+  if (list.length >= 60 && list.length % 60 === 0) kids.push(el('button', { type: 'button', className: 'more', onclick: act(older) }, 'הודעות קודמות'));
+  let day = '';
+  for (const m of list) { const d = dayOf(m.at); if (d !== day) { day = d; kids.push(el('div', { className: 'day' }, d)); } kids.push(...bubble(m, c?.group)); }
+  if (!list.length) kids.push(el('p', { className: 'empty' }, 'כאן יופיעו ההודעות של השיחה, מרגע שהמסך הזה הותקן.'));
+  feed.replaceChildren(...kids); if (stick && atEnd) feed.scrollTop = feed.scrollHeight;
+}
+async function older() { const first = list[0], feed = $('#feed'), h = feed.scrollHeight; const more = await api(`app/messages?wa=${encodeURIComponent(now)}&at=${first.at}&id=${first.id}`); if (!more.length) { toast('אין הודעות קודמות'); return; } list = [...more, ...list]; draw(false); feed.scrollTop = feed.scrollHeight - h; }
+async function load(first) {
+  if (!now) return; const wa = now, rows = await api(`app/messages?wa=${encodeURIComponent(wa)}&limit=${Math.max(60, Math.ceil(list.length / 60) * 60)}`); if (wa !== now) return;
+  const fresh = rows.at(-1)?.id !== list.at(-1)?.id; list = rows; if (first) pinned = true; draw(); if (first) $('#feed').scrollTop = $('#feed').scrollHeight;
+  if ((first || fresh) && !document.hidden && chats.find((c) => c.wa === wa)?.unread) api('app/seen', { wa }).catch(() => {});
+}
+async function refresh() {
+  const r = await api('app/chats'); chats = r.chats; me = r.me; pushKey = r.push; loaded = true;
+  const s = $('#state'); s.hidden = r.ready; s.textContent = r.ready ? '' : 'הגשר לא מחובר כרגע לוואטסאפ או לגוגל. מה שתכתוב יישלח כשיתחבר.';
+  drawChats(); if (!belled) { belled = true; bell().catch(() => {}); }
+}
+function go(wa, push = true) {
+  now = wa || ''; list = []; reply = null; picked = []; openFor = 0; showReply(); showPicked();
+  $('#app').className = now ? 'talk' : 'list'; if (push && decodeURIComponent(location.hash.slice(1)) !== now) history[now ? 'pushState' : 'replaceState'](null, '', now ? `#${encodeURIComponent(now)}` : '/m');
+  drawChats(); draw(); if (now) load(true).catch((e) => toast(e.message, true));
+}
+
+/* ---------- writing ---------- */
+async function upload(f) {
+  let r; try { r = await fetch(`/api/app/upload?name=${encodeURIComponent(f.name)}&type=${encodeURIComponent(f.type || '')}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: f }); } catch { throw new Error('הקובץ לא עלה. אין חיבור לגשר'); }
+  const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'הקובץ לא עלה'); return j.token;
+}
+async function send(files = picked, text = $('#text').value) {
+  if (!now) return; if (!text.trim() && !files.length) return;
+  const b = $('#go'); b.disabled = true;
+  try {
+    const marks = []; for (const f of files) { if (f.size > 64 * 1048576) throw new Error(`${f.name}: גדול מ-64MB`); marks.push(await upload(f)); }
+    await api('app/send', { wa: now, text, files: marks, quote: reply?.key || '' });
+    if (files === picked) { $('#text').value = ''; grow(); picked = []; showPicked(); } reply = null; showReply();
+    pinned = true; await load(); $('#feed').scrollTop = $('#feed').scrollHeight; refresh().catch(() => {});
+  } finally { b.disabled = false; }
+}
+const grow = () => { const t = $('#text'); t.style.height = 'auto'; t.style.height = `${Math.min(140, t.scrollHeight + 2)}px`; };
+let recorder = null;
+async function record() {
+  const mic = $('#mic');
+  if (recorder) { recorder.stop(); return; }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) throw new Error('הדפדפן הזה לא מאפשר להקליט');
+  let stream; try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { throw new Error('צריך לאשר לדף להשתמש במיקרופון'); }
+  const parts = [], wa = now; recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
+  recorder.onstop = act(async () => {
+    const type = recorder.mimeType || 'audio/webm'; recorder = null; mic.classList.remove('rec'); mic.textContent = '🎤'; mic.setAttribute('aria-label', 'הקלטה'); stream.getTracks().forEach((t) => t.stop());
+    const blob = new Blob(parts, { type }); if (blob.size < 800 || wa !== now) return;
+    await send([new File([blob], `UserRecording.${type.includes('mp4') ? 'm4a' : 'webm'}`, { type: type.split(';')[0] })], '');
+  });
+  recorder.start(); mic.classList.add('rec'); mic.textContent = '⏹'; mic.setAttribute('aria-label', 'סיום ההקלטה ושליחה');
+}
+
+/* ---------- being told about a new message ---------- */
+const canPush = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
+const keyBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+async function bell() {
+  const b = $('#bell'); if (!canPush() || !pushKey) { b.hidden = false; b.textContent = 'התראות'; b.onclick = () => toast(window.isSecureContext ? 'הדפדפן הזה לא תומך בהתראות' : 'התראות פועלות רק בכתובת מאובטחת שהדפדפן סומך עליה', true); return; }
+  let reg, sub; try { reg = await navigator.serviceWorker.register('/sw.js'); sub = await reg.pushManager.getSubscription(); } catch { b.hidden = false; b.textContent = 'התראות'; b.onclick = () => toast('הדפדפן הזה לא מאפשר התראות לדף הזה', true); return; }
+  b.hidden = false; b.textContent = sub ? 'התראות פועלות' : 'הפעלת התראות';
+  if (sub) api('app/push', sub.toJSON()).catch(() => {}); // the bridge may have forgotten this phone
+  b.onclick = act(async () => {
+    if (sub) { if (!confirm('לכבות את ההתראות בטלפון הזה?')) return; await api('app/push/remove', { endpoint: sub.endpoint }); await sub.unsubscribe(); toast('ההתראות כובו'); return bell(); }
+    if (!matchMedia('(display-mode: standalone)').matches && /iPhone|iPad/.test(navigator.userAgent)) throw new Error('באייפון מוסיפים קודם את הדף למסך הבית, ומפעילים התראות מתוכו');
+    if (await Notification.requestPermission() !== 'granted') throw new Error('ההתראות חסומות לדף הזה. אפשר להתיר אותן בהגדרות הדפדפן');
+    const made = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(pushKey) }); await api('app/push', made.toJSON()); toast('מעכשיו תגיע התראה על כל הודעה חדשה'); return bell();
+  });
+}
+
+function login(setup) {
+  if (signedOut) return; signedOut = true;
+  if (setup) { location.href = '/'; return; }
+  const p = el('input', { type: 'password', autocomplete: 'current-password', id: 'pw', 'aria-label': 'סיסמת הגשר' });
+  document.body.replaceChildren(el('form', { className: 'login', onsubmit: async (e) => { e.preventDefault(); try { const r = await fetch('/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: p.value }) }); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'שגיאה'); location.reload(); } catch (x) { alert(x.message); } } },
+    el('b', {}, 'הודעות הגשר'), el('label', { htmlFor: 'pw' }, 'סיסמת הגשר'), p, el('button', { className: 'send' }, 'כניסה'), el('small', {}, 'קותיס מערכות תקשורת')));
+  document.body.style.display = 'grid'; p.focus();
+}
+
+$('#find').oninput = drawChats;
+$('#feed').onscroll = () => { const f = $('#feed'); pinned = f.scrollHeight - f.scrollTop - f.clientHeight < 80; };
+$('#back').onclick = () => go('');
+$('#write').onsubmit = act(async (e) => { e.preventDefault(); await send(); });
+$('#text').oninput = grow;
+$('#text').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(min-width:721px)').matches) { e.preventDefault(); $('#write').requestSubmit(); } };
+$('#clip').onclick = () => $('#file').click();
+$('#file').onchange = () => { picked = [...$('#file').files].slice(0, 10); $('#file').value = ''; showPicked(); };
+$('#mic').onclick = act(record);
+$('#reply button').onclick = () => { reply = null; showReply(); };
+window.onpopstate = () => go(decodeURIComponent(location.hash.slice(1)), false);
+navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.wa) go(e.data.wa); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh().catch(() => {}); load().catch(() => {}); } });
+
+let timer;
+function follow() {
+  const changed = (wa) => { clearTimeout(timer); timer = setTimeout(() => { refresh().catch(() => {}); if (!wa || wa === now) load().catch(() => {}); }, 150); };
+  if (!window.EventSource) { setInterval(() => changed(''), 5000); return; }
+  const es = new EventSource('/api/app/events'); es.onmessage = (e) => { try { changed(JSON.parse(e.data).wa); } catch { changed(''); } };
+  es.onerror = () => { if (es.readyState === EventSource.CLOSED) setTimeout(follow, 5000); };
+  setInterval(() => { if (!document.hidden) changed(''); }, 60_000); // in case a line was missed while the connection was down
+}
+refresh().then(() => { go(decodeURIComponent(location.hash.slice(1)), false); follow(); }).catch((e) => { if (!signedOut) toast(e.message, true); });

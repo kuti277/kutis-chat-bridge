@@ -1,0 +1,16 @@
+{
+  "name": "הודעות הגשר",
+  "short_name": "הודעות",
+  "description": "קריאה וכתיבה של ההודעות שעוברות בגשר - קותיס מערכות תקשורת",
+  "start_url": "/m",
+  "scope": "/",
+  "display": "standalone",
+  "dir": "rtl",
+  "lang": "he",
+  "background_color": "#eef2f5",
+  "theme_color": "#1b3a5c",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

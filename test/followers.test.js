@@ -60,12 +60,12 @@ test('an answer by mail is written in WhatsApp and in Chat under the name, tags 
     await r.from({ conversation: 'מי מגיע?' }); await r.settle(); const last = r.letters().at(-1), before = r.wa.sent.length;
 
     r.answer(last, 'אני מגיע @יוסי לוי\nעם הקבלה', { file: 'קבלה.pdf' }); await r.read();
-    const sent = r.wa.sent.slice(before); assert.equal(sent.length, 2); assert.ok(sent.every((s) => s.jid === GROUP));
-    assert.equal(sent[0].content.text, '*משה לוי · מייל*\nאני מגיע @777\nעם הקבלה'); assert.deepEqual(sent[0].content.mentions, ['777@lid']);
-    assert.equal(sent[1].content.fileName, 'קבלה.pdf'); assert.equal(sent[1].content.document.toString(), '%PDF-1.4 a small file');
+    const sent = r.wa.sent.slice(before); assert.equal(sent.length, 1); assert.ok(sent.every((s) => s.jid === GROUP));
+    assert.equal(sent[0].content.caption, '*משה לוי · מייל*\nאני מגיע @777\nעם הקבלה'); assert.deepEqual(sent[0].content.mentions, ['777@lid']);
+    assert.equal(sent[0].content.fileName, 'קבלה.pdf'); assert.equal(sent[0].content.document.toString(), '%PDF-1.4 a small file');
     const chat = r.g.messages.at(-1); assert.equal(chat.text, '*משה לוי · מייל*\nאני מגיע @יוסי לוי\nעם הקבלה'); assert.equal(chat.attachment[0].contentName, 'קבלה.pdf');
     assert.equal(r.letters(GUEST).length, 2, 'the writer does not get their own words back'); const copy = r.letters(OTHER).at(-1); assert.equal(copy.fromName, 'משה לוי · מייל · משפחה'); assert.equal(copy.text, 'אני מגיע @יוסי לוי\nעם הקבלה'); assert.equal(copy.files[0].name, 'קבלה.pdf');
-    await r.settle(); await r.settle(); assert.equal(r.wa.sent.length, before + 2, 'what the bridge wrote in Chat does not come back to WhatsApp'); assert.deepEqual([...r.srv.seen], [1]);
+    await r.settle(); await r.settle(); assert.equal(r.wa.sent.length, before + 1, 'what the bridge wrote in Chat does not come back to WhatsApp'); assert.deepEqual([...r.srv.seen], [1]);
 
     r.g.say('spaces/S1', { text: 'תודה @רות', quotedMessageMetadata: { name: chat.name } }); await r.settle();
     const reply = r.wa.sent.at(-1); assert.equal(reply.quoted.key.id, sent[0].id, 'an answer in Chat points at the same message in WhatsApp'); assert.match(r.letters(OTHER).at(-1).text, /^🔔 תייגו אותך/); assert.doesNotMatch(r.letters(GUEST).at(-1).text, /🔔/);

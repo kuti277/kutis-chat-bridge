@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { createServer as createSecure } from 'node:https';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { createWriteStream, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -16,6 +16,7 @@ import { createBridge } from './bridge.js';
 import { createScreen } from './screen.js';
 import { openExported } from './exported.js';
 import { createMail } from './mail.js';
+import { createApp, SHOWN } from './app.js';
 import { cleanName, phoneOf } from './text.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,7 +24,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const HOME = process.env.KUTIS_HOME || join(homedir(), 'KUTIS-Chat-Bridge');
 const VERSION = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/manifest+json', '.png': 'image/png' };
 const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, history: true, relay: false, relayGroups: false, chatGroups: true, relayPhone: '', myName: '', members: [] };
 const MAX_EXPORT = 2 * 1024 ** 3, MAX_LINES = 10_000;
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -39,7 +40,8 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   /** An uploaded export is kept only until its last message has passed. */
   const mailFiles = join(data, 'mailfiles'); mkdirSync(mailFiles, { recursive: true }); // what came attached to an answer by mail, until it has passed on
   const keep = (buf) => { const p = join(mailFiles, randomBytes(12).toString('hex')); writeFileSync(p, buf); return p; };
-  const tidy = () => { db.cleanup(); for (const f of readdirSync(mailFiles)) if (Date.now() - statSync(join(mailFiles, f)).mtimeMs > 3 * 86_400_000) rmSync(join(mailFiles, f), { force: true }); for (const f of readdirSync(imports)) if (!offered.has(f) && !db.one("SELECT 1 FROM jobs WHERE done=0 AND dir='hist' AND payload LIKE ?", `%${f}%`)) rmSync(join(imports, f), { force: true }); };
+  const app = createApp({ db, dir: join(data, 'appfiles') }), uploads = new Map(); // files that the messages screen is about to send
+  const tidy = () => { db.cleanup(); app.tidy(); for (const f of readdirSync(mailFiles)) if (Date.now() - statSync(join(mailFiles, f)).mtimeMs > 3 * 86_400_000) rmSync(join(mailFiles, f), { force: true }); for (const f of readdirSync(imports)) if (!offered.has(f) && !db.one("SELECT 1 FROM jobs WHERE done=0 AND dir='hist' AND payload LIKE ?", `%${f}%`)) rmSync(join(imports, f), { force: true }); };
   tidy(); const timer = setInterval(tidy, 3_600_000); timer.unref();
 
   let bridge;
@@ -50,20 +52,22 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   const mode = () => db.get('g_mode') || (db.get('g_token') || !window() ? 'official' : 'browser');
   const gc = new Proxy({}, { get: (_, key) => (mode() === 'browser' ? gmail : official)[key] });
   const mail = createMail({ db });
-  bridge = createBridge({ db, wa, gc, mail, keep, settings: () => (mode() === 'browser' ? { ...settings, members: [] } : settings) });
+  bridge = createBridge({ db, wa, gc, mail, keep, hear: (l, e) => app.hear(l, e), settings: () => (mode() === 'browser' ? { ...settings, members: [] } : settings) });
   let reading = false;
   const readMailbox = async () => { if (reading || !mail.configured() || !settings.active) return; reading = true; try { await mail.poll((m) => bridge.fromMail(m)); } finally { reading = false; } };
   const mailTimer = setInterval(() => { readMailbox().catch((e) => db.log('error', 'מייל', e.message)); }, mailEvery); mailTimer.unref();
 
   /* ---------- access ---------- */
-  const tokens = new Map(), tries = new Map();
+  // who is signed in is remembered across a restart, or a phone would have to sign in again after every nightly update; only a hash of each ticket is kept
+  const digest = (t) => createHash('sha256').update(String(t || '')).digest('hex'), SESSION = 60 * 86_400_000;
+  const tokens = new Map(Object.entries(db.get('sessions', {})).filter(([, exp]) => exp > Date.now())), tries = new Map();
   const same = (a, b) => { const h = (x) => createHash('sha256').update(String(x)).digest(); return timingSafeEqual(h(a), h(b)); };
   const cookie = (req) => /(?:^|;\s*)kbridge=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
   const hash = (p, salt) => scryptSync(String(p), salt, 32).toString('hex');
   const chosen = () => (setup && !password ? db.get('admin', null) : null), unset = () => setup && !password && !chosen();
   const correct = (p) => { const c = chosen(); return c ? same(hash(p, c.salt), c.hash) : !!password && same(p, password); };
-  const signedIn = (req) => { if (!password && !setup) return true; const exp = tokens.get(cookie(req)); return !!exp && exp > Date.now(); };
-  const isUpload = (req) => req.method === 'POST' && req.url.split('?')[0] === '/api/chats/export';
+  const signedIn = (req) => { if (!password && !setup) return true; const exp = tokens.get(digest(cookie(req))); return !!exp && exp > Date.now(); };
+  const isUpload = (req) => req.method === 'POST' && ['/api/chats/export', '/api/app/upload'].includes(req.url.split('?')[0]);
   function guard(req) {
     const name = (req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
     if (local && (!LOOPBACK.has(name) || req.headers['x-forwarded-for'])) throw new Fail(403, 'מסך הניהול נפתח רק מהמחשב הזה');
@@ -92,12 +96,38 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       return { file: name, name: l.name, count: kept.length, known: all.length - list.length, older: list.length - kept.length, media: kept.filter((m) => m.file).length, from: kept[0]?.at, to: kept.at(-1)?.at, authors: [...new Set(kept.map((m) => m.author))].slice(0, 5) };
     } catch (e) { offered.delete(name); rmSync(path, { force: true }); throw e; }
   }
+  /** A file the messages screen is about to send. It waits here until the message itself comes. */
+  async function attach(req, q) {
+    const chunks = []; let n = 0; for await (const c of req) { n += c.length; if (n > 64 * 1024 * 1024) throw new Fail(413, 'הקובץ גדול מ-64MB'); chunks.push(c); }
+    if (!n) throw new Fail(400, 'הקובץ ריק');
+    const type = String(q.get('type') || '').split(';')[0].trim().toLowerCase(), token = randomBytes(12).toString('hex'), kept = app.keep(Buffer.concat(chunks));
+    uploads.set(token, { ...kept, mime: /^[\w.+-]+\/[\w.+-]+$/.test(type) ? type : 'application/octet-stream', name: String(q.get('name') || 'file').replace(/[\\/\r\n"]+/g, '_').slice(-150), size: n });
+    if (uploads.size > 40) uploads.delete(uploads.keys().next().value);
+    return { token };
+  }
+  /** A message's file for the page. A kind the browser may show is shown; anything else is only saved, and nothing in it can run. */
+  function hand(req, res, id) {
+    const f = app.file(id); if (!f) throw new Fail(404, 'הקובץ כבר לא שמור');
+    const shown = SHOWN.test(f.mime), range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || ''); let from = 0, to = f.size - 1;
+    if (range && (range[1] || range[2])) { if (range[1]) { from = Number(range[1]); if (range[2]) to = Math.min(to, Number(range[2])); } else from = Math.max(0, f.size - Number(range[2])); }
+    const part = !!range && from <= to && from < f.size; if (!part) { from = 0; to = f.size - 1; }
+    res.writeHead(part ? 206 : 200, { 'content-type': shown ? f.mime : 'application/octet-stream', 'content-length': to - from + 1, 'accept-ranges': 'bytes', ...(part ? { 'content-range': `bytes ${from}-${to}/${f.size}` } : {}), 'content-disposition': `${shown ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(f.name || 'file')}`, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'" });
+    if (f.size) createReadStream(f.path, { start: from, end: to }).on('error', () => res.destroy()).pipe(res); else res.end();
+    return undefined;
+  }
+  /** Keeps one request open and says through it that something changed, so the page does not have to keep asking. */
+  function follow(req, res) {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no' }); res.write('retry: 3000\n\n');
+    const off = app.listen((ev) => res.write(`data: ${JSON.stringify(ev)}\n\n`)), beat = setInterval(() => res.write(': \n\n'), 25_000);
+    req.on('close', () => { off(); clearInterval(beat); });
+    return undefined;
+  }
   const bad = async (fn) => { try { return await fn(); } catch (e) { throw e instanceof Fail ? e : new Fail(400, e.message); } };
 
   const chatRows = () => db.all('SELECT l.wa, l.name, l.is_group, l.on_, l.uri, l.last_at, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM jobs j WHERE j.wa=l.wa AND j.done=0) waiting FROM links l ORDER BY l.last_at DESC LIMIT 500').map((c) => ({ ...c, uri: /^https:\/\//.test(c.uri || '') ? c.uri : '' }));
   const api = {
     'GET state': () => ({
-      wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: window(), screen: !local }, settings, mail: mail.status(), problem: bridge.problem(), password: !!password || setup, local, version: VERSION,
+      wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: window(), screen: !local }, settings, mail: mail.status(), phones: app.phones(), problem: bridge.problem(), password: !!password || setup, local, version: VERSION,
       past: db.one("SELECT COUNT(*) n FROM jobs WHERE done=0 AND dir='hist'").n, pastSaved: db.one('SELECT COUNT(*) n FROM past').n,
       waiting: db.one('SELECT COUNT(*) n FROM jobs WHERE done=0').n, chats: db.one('SELECT COUNT(*) n FROM links WHERE space IS NOT NULL').n,
       today: Object.fromEntries(db.all('SELECT dir, COUNT(*) n FROM jobs WHERE done=1 AND error IS NULL AND at>? GROUP BY dir', new Date().setHours(0, 0, 0, 0)).map((r) => [r.dir, r.n])),
@@ -131,6 +161,19 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     'POST google/start': () => bad(() => ({ url: official.authUrl(`http://127.0.0.1:${port}`) })),
     'POST google/finish': (b) => bad(async () => { let u; try { u = new URL(String(b.url || '').trim()); } catch { throw new Error('צריך להדביק את הכתובת המלאה משורת הכתובת'); } return { email: await official.finish(u.searchParams) }; }),
     'POST google/disconnect': async () => { await gc.disconnect(); return gc.status(); },
+    'GET app/chats': () => ({ chats: app.chats(), me: settings.myName || wa.myName() || '', push: app.pushKey(), ready: wa.ready() && gc.ready(), version: VERSION }),
+    'GET app/messages': (q) => app.messages(String(q.wa || ''), q.at ? { at: Number(q.at), id: Number(q.id) } : null, q.limit),
+    'POST app/seen': (b) => { app.seen(String(b.wa)); return {}; },
+    'POST app/send': (b) => bad(() => {
+      const l = db.one('SELECT * FROM links WHERE wa=?', String(b.wa)); if (!l) throw new Error('השיחה לא נמצאה'); if (!wa.ready()) throw new Error('הוואטסאפ של הגשר לא מחובר כרגע');
+      const marks = (Array.isArray(b.files) ? b.files : []).slice(0, 10).map(String), files = marks.map((t) => { const f = uploads.get(t); if (!f) throw new Error('הקובץ כבר לא כאן. צריך לצרף אותו שוב'); return f; }), text = String(b.text || '').slice(0, 20_000);
+      const key = bridge.write(l.wa, { text, files: files.map(({ path, mime, name, size }) => ({ path, mime, name, size })), quote: b.quote });
+      app.wrote(l, key, { author: settings.myName || wa.myName() || 'אני', text: text.trim(), quote: String(b.quote || ''), files }); for (const t of marks) uploads.delete(t);
+      return { key };
+    }),
+    'POST app/react': (b) => bad(async () => { if (!wa.ready()) throw new Error('הוואטסאפ של הגשר לא מחובר כרגע'); await bridge.react(String(b.wa), String(b.key), String(b.text || '').slice(0, 16)); return {}; }),
+    'POST app/push': (b) => bad(() => { app.subscribe(b); return { phones: app.phones() }; }),
+    'POST app/push/remove': (b) => { app.unsubscribe(b.endpoint); return {}; },
     'POST mail': (b) => bad(() => mail.save({ ...b, plain: !!b.plain && LOOPBACK.has(String(b.smtpHost)) && LOOPBACK.has(String(b.imapHost)) })),
     'POST mail/forget': () => { mail.forget(); return {}; },
     'POST chats/mail': (b) => bad(() => bridge.mailAdd(String(b.wa), b.email, b.name, !!b.history)),
@@ -164,7 +207,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       let q = ''; try { await official.finish(u.searchParams); } catch (e) { q = `?error=${encodeURIComponent(e.message)}`; }
       res.writeHead(303, { location: `/${q}` }); return res.end();
     }
-    const enter = () => { const token = randomBytes(24).toString('base64url'); tokens.set(token, Date.now() + 14 * 86_400_000); return send(200, {}, { 'set-cookie': `kbridge=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=1209600${local ? '' : '; Secure'}` }); };
+    const enter = () => { const token = randomBytes(24).toString('base64url'); for (const [k, exp] of tokens) if (exp < Date.now()) tokens.delete(k); tokens.set(digest(token), Date.now() + SESSION); db.set('sessions', Object.fromEntries(tokens)); return send(200, {}, { 'set-cookie': `kbridge=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION / 1000}${local ? '' : '; Secure'}` }); };
     if (path === '/api/setup' && req.method === 'POST') {
       const p = String((await body(req)).password || ''); if (!unset()) throw new Fail(409, 'כבר נקבעה סיסמה'); if (p.length < 10) throw new Fail(400, 'צריך לפחות 10 תווים');
       const salt = randomBytes(16).toString('hex'); db.set('admin', { salt, hash: hash(p, salt) }); return enter();
@@ -179,13 +222,15 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     }
     if (path.startsWith('/api/')) {
       if (!signedIn(req)) return send(401, { error: 'צריך להיכנס', setup: unset() });
-      if (isUpload(req)) return send(200, await upload(req, u.searchParams.get('wa') || ''));
+      if (isUpload(req)) return send(200, path === '/api/app/upload' ? await attach(req, u.searchParams) : await upload(req, u.searchParams.get('wa') || ''));
+      if (req.method === 'GET' && path === '/api/app/file') return hand(req, res, u.searchParams.get('id'));
+      if (req.method === 'GET' && path === '/api/app/events') return follow(req, res);
       const fn = api[`${req.method} ${path.slice(5)}`]; if (!fn) throw new Fail(404, 'לא נמצא');
-      return send(200, (await fn(req.method === 'POST' ? await body(req) : {})) ?? {});
+      return send(200, (await fn(req.method === 'POST' ? await body(req) : Object.fromEntries(u.searchParams))) ?? {});
     }
-    const file = { '/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/icon.svg': 'icon.svg', ...(local ? {} : { '/screen.html': 'screen.html', '/screen.js': 'screen.js' }) }[path] || (path.startsWith('/viewer/') && !local && signedIn(req) ? screen.file(path.slice(8)) : '');
+    const file = { '/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/icon.svg': 'icon.svg', '/m': 'm.html', '/m.js': 'm.js', '/m.css': 'm.css', '/sw.js': 'sw.js', '/manifest.json': 'manifest.json', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', ...(local ? {} : { '/screen.html': 'screen.html', '/screen.js': 'screen.js' }) }[path] || (path.startsWith('/viewer/') && !local && signedIn(req) ? screen.file(path.slice(8)) : '');
     if (!file || req.method !== 'GET') throw new Fail(404, 'לא נמצא');
-    res.writeHead(200, { 'content-type': `${TYPES[extname(file)]}; charset=utf-8`, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'" });
+    res.writeHead(200, { 'content-type': `${TYPES[extname(file)]}; charset=utf-8`, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'" });
     res.end(await readFile(resolve(root, 'public', file)));
   }
   const server = (tls ? createSecure.bind(null, tls) : createServer)((req, res) => route(req, res).catch((e) => {
@@ -205,7 +250,8 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   return {
     port: server.address().port, db, bridge, gc,
     readMailbox,
-    async close() { clearInterval(timer); clearInterval(mailTimer); await mail.idle(); server.closeAllConnections(); await new Promise((r) => { server.close(r); }); await wa.stop(); await gmail.stop(); await bridge.stop(); db.close(); },
+    app,
+    async close() { clearInterval(timer); clearInterval(mailTimer); await mail.idle(); await app.idle(); server.closeAllConnections(); await new Promise((r) => { server.close(r); }); await wa.stop(); await gmail.stop(); await bridge.stop(); db.close(); },
   };
 }
 

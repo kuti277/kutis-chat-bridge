@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1b3a5c">
+<title>הודעות הגשר</title>
+<link rel="icon" href="icon.svg"><link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icon-192.png"><link rel="stylesheet" href="m.css">
+</head>
+<body>
+<div id="app" class="list">
+  <section id="side" aria-label="שיחות">
+    <header class="bar"><img src="icon.svg" alt="" width="28" height="28"><b>הודעות</b><span class="grow"></span><button id="bell" class="icon" type="button" hidden></button></header>
+    <p id="state" class="note" role="status" hidden></p>
+    <div class="find"><input id="find" type="search" placeholder="חיפוש שיחה" aria-label="חיפוש שיחה"></div>
+    <div id="chats" role="list"></div>
+    <footer>קותיס מערכות תקשורת</footer>
+  </section>
+  <section id="room" aria-label="שיחה">
+    <header class="bar"><button id="back" class="icon" type="button" aria-label="חזרה לרשימת השיחות">→</button><b id="title"></b></header>
+    <div id="feed" tabindex="0"></div>
+    <form id="write">
+      <div id="reply" hidden><span></span><button type="button" class="icon" aria-label="ביטול התגובה">×</button></div>
+      <div id="picked" hidden></div>
+      <div class="line">
+        <button id="clip" class="icon" type="button" aria-label="צירוף קובץ">📎</button>
+        <textarea id="text" rows="1" placeholder="הודעה" aria-label="הודעה"></textarea>
+        <button id="mic" class="icon" type="button" aria-label="הקלטה">🎤</button>
+        <button id="go" class="send" type="submit">שליחה</button>
+      </div>
+      <input id="file" type="file" multiple hidden>
+    </form>
+  </section>
+</div>
+<div id="toast" role="status" hidden></div>
+<script type="module" src="m.js"></script>
+</body>
+</html>

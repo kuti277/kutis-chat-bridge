@@ -20,7 +20,7 @@ const DAY = 86_400_000, GIVE_UP = 3 * DAY, MIN = 60_000;
  * The two-way engine. Every message becomes a stored job first, and jobs of one chat and direction run in order,
  * so nothing is lost or reordered when one side is offline or the program restarts.
  */
-export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900, mail = null, keep = null }) {
+export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900, mail = null, keep = null, hear = null }) {
   const running = new Map(), locks = new Map(), retry = new Map();
   let filled = false, problem = '', timer = null, ticking = false, lastList = 0, roomsAt = 0, groupNext = 0, cold = 0, hasActivity = false, waNext = 0;
   const link = (id) => db.one('SELECT * FROM links WHERE wa=?', id);
@@ -47,7 +47,12 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     if (!active() || db.one('SELECT 1 FROM sent WHERE wa_id=?', m.id)) return false;
     const mine = m.isGroup && db.one('SELECT wa FROM relay WHERE grp=?', m.ids[0]); if (mine) return fromRelay(mine.wa, m);
     const s = settings(); if (m.isGroup ? !s.groups : !s.privateChats) return false;
-    const c = readContent(m.raw); if (!c) return false;
+    const c = readContent(m.raw);
+    if (!c) { // a reaction that was taken back cannot be taken back in Chat, but the messages screen stops showing it
+      const back = m.raw?.message?.reactionMessage, l = back?.key?.id && !back.text ? link(resolve(m.ids)) : null;
+      if (l?.on_) said(l, { react: back.key.id, text: '', author: m.fromMe ? settings().myName || wa.myName() || 'אני' : m.author || 'וואטסאפ', mine: !!m.fromMe });
+      return false;
+    }
     const id = resolve(m.ids), l = ensure(id, m.chatName, m.isGroup);
     if (!l.on_) return false;
     const change = c.revoke || c.edit || c.react;
@@ -282,8 +287,8 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       const rows = db.all('SELECT * FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, c.revoke || c.edit), first = rows[0];
       // only whoever wrote the message may change its copy
       if (!first || !!first.from_me !== !!p.fromMe || (!p.fromMe && !p.authors.some((a) => JSON.parse(first.author || '[]').includes(a)))) return;
-      if (c.revoke) { for (const r of rows) { await gc.remove(r.chat_name, !!r.as_bot).catch((e) => { if (e.status !== 404) throw e; }); db.run('DELETE FROM map WHERE chat_name=?', r.chat_name); } return; }
-      await gc.patch(first.chat_name, split(toChatText({ author, text: `${c.text}\n_(נערך)_` }))[0], !!first.as_bot); toMail(l, { author: who, text: `✏️ ${c.text}`, skip: p.skipMail }); return;
+      if (c.revoke) { for (const r of rows) { await gc.remove(r.chat_name, !!r.as_bot).catch((e) => { if (e.status !== 404) throw e; }); db.run('DELETE FROM map WHERE chat_name=?', r.chat_name); } said(l, { revoke: c.revoke }); return; }
+      await gc.patch(first.chat_name, split(toChatText({ author, text: `${c.text}\n_(נערך)_` }))[0], !!first.as_bot); said(l, { edit: c.edit, text: c.text, author: who, skip: p.skipMail }); return;
     }
     if (c.react) {
       const r = db.one('SELECT snippet, author FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, c.react); if (!l.space) return;
@@ -318,8 +323,8 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
         db.run('INSERT OR REPLACE INTO map VALUES(?,?,?,?,?,?,?,?,?)', r.name, id, p.id, p.fromMe ? 1 : 0, JSON.stringify(p.authors), snippet(c.text || c.media?.label), r.thread?.name || '', asBot ? 1 : 0, now());
       });
     }
-    // whoever follows the chat by mail gets the same message, once it is in Chat
-    if (!p.past && !c.react) toMail(l, { author: who, text: [c.quote ? `> ${c.quote.author ? `${cleanName(c.quote.author)}: ` : ''}${snippet(c.quote.text) || 'הודעה'}` : '', c.text].filter(Boolean).join('\n'), files: file ? [file] : [], skip: p.skipMail });
+    // the message is in Chat: whoever follows the chat by mail gets it, and the bridge's own messages screen shows it
+    said(l, { waId: p.id, mine: !!p.fromMe, author: who, text: c.text, quote: c.quote && !c.react ? { author: c.quote.author, text: c.quote.text } : null, files: file ? [file] : [], skip: p.skipMail, at: p.at || now(), past: !!p.past, react: c.react || '', unheard: !!p.unheard });
   }
 
   /* ---------- Chat -> WhatsApp ---------- */
@@ -410,7 +415,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (f) items.push(await forWhatsApp(f.buf, f.mime, f.name)); else text = [text, unreadable(g.uri)].filter(Boolean).join('\n');
     }
     if (!text && !items.length) { db.log('error', 'הודעה מהצ\'אט לא זוהתה', `${l.name}: סוג הודעה שהגשר עוד לא מכיר`); return; }
-    const mentions = [], said = text;
+    const mentions = [], words = text;
     if (l.is_group && text.includes('@')) text = splitTags(text, await wa.members(id).catch(() => [])).map((t) => { if (!t.id) return t.text; if (!mentions.includes(t.id)) mentions.push(t.id); return `@${t.id.split('@')[0]}`; }).join('');
     const q = db.one('SELECT * FROM map WHERE chat_name=?', m.quotedMessageMetadata?.name || '') || (m.threadReply && db.one('SELECT * FROM map WHERE thread=? ORDER BY at LIMIT 1', m.thread?.name || '')) || null;
     let quoted = q?.wa_id && !q.wa_id.startsWith('zip-') ? { key: { remoteJid: id, id: q.wa_id, fromMe: !!q.from_me, ...(l.is_group && !q.from_me ? { participant: JSON.parse(q.author || '[]').at(-1) } : {}) }, message: { conversation: q.snippet || 'הודעה' } } : undefined;
@@ -429,7 +434,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       const grp = settings().relay && db.one('SELECT grp FROM relay WHERE wa=?', id)?.grp; // the regular phone sees what was written in Chat too
       if (grp) { const gid = waId(`gc|${grp}|${mid}`), { mentions: _, ...same } = content; await deliver(grp, same, gid).then(() => remember(grp, gid, mid, true, [], content.text ?? content.caption ?? ''), (e) => db.log('error', 'קבוצה לטלפון שלי', e.message)); }
     }
-    toMail(l, { author: name, text: said, files: items.map(asFile) });
+    said(l, { waId: waId(`${m.name}|${Math.max(0, out.findIndex((c) => c.text !== ''))}`), mine: isMe, author: name, text: words, quote: q ? { author: '', text: q.snippet } : null, files: items.map(asFile), at: Date.parse(m.createTime) || now() });
   }
   const p2done = new Set();
 
@@ -441,6 +446,12 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
   function letter(m, { author = '', text = '', files = [], first = false }) {
     const n = first ? 0 : db.one('UPDATE mailers SET n=n+1 WHERE token=? RETURNING n', m.token).n;
     return { to: m.email, fromName: author ? `${cleanName(author)} · ${m.subject}` : m.subject, subject: m.subject, text, files, foot: first ? 'קותיס מערכות תקשורת' : '', id: `kcb.${m.token}.${n}`, refs: first ? [] : [`kcb.${m.token}.0`] };
+  }
+  /** Something was said in a chat, on either side, and has passed. */
+  function said(l, e) {
+    if (!e.past && !e.react && !e.revoke) toMail(l, { author: e.author, text: e.edit ? `✏️ ${e.text}` : [e.quote ? `> ${e.quote.author ? `${cleanName(e.quote.author)}: ` : ''}${snippet(e.quote.text) || 'הודעה'}` : '', e.text].filter(Boolean).join('\n'), files: e.files, skip: e.skip });
+    if (e.unheard) return;
+    try { hear?.(l, e); } catch (x) { db.log('error', 'מסך ההודעות', x.message); }
   }
   function toMail(l, { author, text = '', files = [], skip = '' }) {
     if (!text && !files.length) return;
@@ -463,21 +474,28 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     if (enqueue('mail', l.wa, `mail|${id}`, { id, name: who.name, email: who.email, text: m.text, files, at: now() })) run('mail', l.wa);
     return true;
   }
+  /** Words that did not come from WhatsApp or from Chat: an answer by mail, or the bridge's own messages screen. They are written on both sides. */
   async function fromMailbox(id, p) {
     const l = link(id); if (!l?.on_) return;
-    const as = `${p.name} · מייל`, head = bold(as), mid = (n) => waId(`mail|${p.id}|${n}`), items = [];
-    for (const f of p.files || []) { try { items.push(await forWhatsApp(await readFile(f.path), f.mime, f.name)); } catch (e) { db.log('error', 'קובץ ממייל', e.message); } }
+    const as = p.app ? settings().myName || wa.myName() || 'אני' : `${p.name} · מייל`, head = !p.app || l.is_group || settings().namesInPrivate ? bold(as) : '', mid = (n) => waId(`mail|${p.id}|${n}`), items = [], kept = [];
+    for (const f of p.files || []) { try { items.push(await forWhatsApp(await readFile(f.path), f.mime, f.name)); kept.push(f); } catch (e) { db.log('error', p.app ? 'קובץ ממסך ההודעות' : 'קובץ ממייל', e.message); } }
     let text = p.text || ''; const mentions = [];
     if (l.is_group && text.includes('@')) text = splitTags(text, await wa.members(id).catch(() => [])).map((t) => { if (!t.id) return t.text; if (!mentions.includes(t.id)) mentions.push(t.id); return `@${t.id.split('@')[0]}`; }).join('');
-    const out = [{ text: text ? `${head}\n${text}` : `${items[0]?.solo || 'קובץ'} מאת ${head}`, ...(mentions.length ? { mentions } : {}) }, ...items.map((x) => x.content)];
-    const grp = settings().relay && db.one('SELECT grp FROM relay WHERE wa=?', id)?.grp;
+    const q = p.quote ? db.one('SELECT * FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, p.quote) : null;
+    let quoted = q && !q.wa_id.startsWith('zip-') ? { key: { remoteJid: id, id: q.wa_id, fromMe: !!q.from_me, ...(l.is_group && !q.from_me ? { participant: JSON.parse(q.author || '[]').at(-1) } : {}) }, message: { conversation: q.snippet || 'הודעה' } } : undefined;
+    const body = [head, text].filter(Boolean).join('\n'), captioned = items.findIndex((i) => !i.solo), out = captioned < 0 ? [{ text: text || !items.length ? body : head ? `${items[0].solo} מאת ${head}` : '' }] : [];
+    items.forEach((it, i) => out.push(i === captioned ? { ...it.content, ...(body ? { caption: body } : {}) } : it.content));
+    const grp = settings().relay && db.one('SELECT grp FROM relay WHERE wa=?', id)?.grp, lead = out.length - items.length; // 1 when the words go as a message of their own
     for (const [i, content] of out.entries()) {
-      await deliver(id, content, mid(i));
-      if (grp) { const gid = waId(`gc|${grp}|${mid(i)}`), { mentions: _, ...same } = content; await deliver(grp, same, gid).then(() => remember(grp, gid, mid(i), true, [], content.text ?? ''), (e) => db.log('error', 'קבוצה לטלפון שלי', e.message)); }
+      if (content.text === '') continue;
+      if (mentions.length && (content.text ?? content.caption)) content.mentions = mentions;
+      await deliver(id, content, mid(i), quoted); quoted = undefined;
+      if (grp) { const gid = waId(`gc|${grp}|${mid(i)}`), { mentions: _, ...same } = content; await deliver(grp, same, gid).then(() => remember(grp, gid, mid(i), true, [], content.text ?? content.caption ?? ''), (e) => db.log('error', 'קבוצה לטלפון שלי', e.message)); }
     }
-    // the same words in Chat, under the follower's name; from there they reach the other followers too
-    const media = (f) => ({ kind: /^image\//.test(f.mime) ? 'image' : /^video\//.test(f.mime) ? 'video' : /^audio\//.test(f.mime) ? 'audio' : 'document', label: 'קובץ', mime: f.mime, size: f.size, name: f.name });
-    ((p.files || []).length ? p.files : [null]).forEach((f, i) => { const key = mid(f && i ? i + 1 : 0); enqueue('wa2gc', id, `wa|${id}|${key}`, { id: key, fromMe: true, as, authors: [], author: '', at: p.at, content: { text: i ? '' : p.text || '', ...(f ? { media: media(f) } : {}) }, ...(f ? { disk: f.path } : {}), skipMail: p.email }); });
+    // the same words in Chat, under the writer's name; from there they reach whoever follows the chat by mail
+    const media = (f) => ({ kind: /^image\//.test(f.mime) ? 'image' : /^video\//.test(f.mime) ? 'video' : /^audio\//.test(f.mime) ? 'audio' : 'document', label: /^audio\//.test(f.mime) ? 'הקלטה' : 'קובץ', mime: f.mime, size: f.size, name: f.name });
+    const quote = q ? { id: q.wa_id, jid: JSON.parse(q.author || '[]').at(-1) || '', text: q.snippet } : undefined;
+    (kept.length ? kept : [null]).forEach((f, i) => { const key = mid(i ? lead + i : 0); enqueue('wa2gc', id, `wa|${id}|${key}`, { id: key, fromMe: true, as, authors: [], author: '', at: p.at, content: { text: i ? '' : p.text || '', ...(f ? { media: media(f) } : {}), ...(quote && !i ? { quote } : {}) }, ...(f ? { disk: f.path } : {}), ...(p.email ? { skipMail: p.email } : {}), ...(p.app && i ? { unheard: true } : {}) }); }); // a second file from the messages screen is already shown there
     run('wa2gc', id);
   }
   /** One earlier message of the chat as a letter: who wrote it, when, the words and the files. */
@@ -573,6 +591,18 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
 
   return {
     fromWhatsApp, fromGroup, fromHistory, fromExport, newInExport, renamed, tick, fromMail,
+    /** Written in the bridge's own messages screen: it goes out as anything the owner writes. Returns the id the message will have in WhatsApp. */
+    write(id, { text = '', files = [], quote = '' }) {
+      const l = link(id), words = String(text).trim(); if (!l) throw new Error('השיחה לא נמצאה'); if (!l.on_) throw new Error('השיחה כבויה. מדליקים אותה במסך הניהול'); if (!words && !files.length) throw new Error('אין מה לשלוח');
+      const key = randomBytes(10).toString('hex'); enqueue('mail', id, `app|${key}`, { id: key, app: true, text: words, files, quote: String(quote || ''), at: now() }); run('mail', id);
+      return waId(`mail|${key}|0`);
+    },
+    /** A reaction from the messages screen, on a message of either side. An empty one takes it back. */
+    async react(id, target, text) {
+      const l = link(id), r = db.one('SELECT * FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, String(target)); if (!l || !r || r.wa_id.startsWith('zip-')) throw new Error('על ההודעה הזאת אי אפשר להגיב');
+      await deliver(id, { react: { text: String(text || ''), key: { remoteJid: id, id: r.wa_id, fromMe: !!r.from_me, ...(l.is_group && !r.from_me ? { participant: JSON.parse(r.author || '[]').at(-1) } : {}) } } }, waId(`react|${r.wa_id}|${now()}`));
+      said(l, { react: r.wa_id, text: String(text || ''), author: settings().myName || wa.myName() || 'אני', mine: true });
+    },
     /** A person who gets the chat by mail, and writes to it by answering. The first letter opens their thread. */
     async mailAdd(id, address, called, history) {
       const l = link(id); if (!l) throw new Error('השיחה לא נמצאה'); if (!mail?.configured()) throw new Error('קודם מגדירים את תיבת המייל של הגשר');
