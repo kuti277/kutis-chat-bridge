@@ -26,9 +26,12 @@ export function names() {
 
 /** All messages of the open space; with an id and an index, brings that attachment into view and says where to click instead. */
 export function messages(wanted, index) {
+  // Chat keeps words in the page that only a screen reader says ("start of quote", the tip on a name): they are not part of the message
+  const unseen = (n) => { if (n.getAttribute('role') === 'tooltip') return true; const c = getComputedStyle(n); if (c.position !== 'absolute' && c.position !== 'fixed') return false; const r = n.getBoundingClientRect(); return r.width <= 1 || r.height <= 1; };
+  let out = () => false;
   const text = (n) => {
     if (n.nodeType === 3) return n.data;
-    if (n.nodeType !== 1 || n.style.display === 'none') return '';
+    if (n.nodeType !== 1 || n.style.display === 'none' || out(n) || unseen(n)) return '';
     if (n.tagName === 'BR') return '\n';
     if (n.tagName === 'IMG') return n.dataset.emoji || n.alt || '';
     let t = [...n.childNodes].map(text).join('');
@@ -63,7 +66,11 @@ export function messages(wanted, index) {
   }
   return all.map((m) => {
     const who = m.querySelector('[data-member-id]'), at = Number(m.querySelector('[data-absolute-timestamp]')?.dataset.absoluteTimestamp), body = m.querySelector('[jsname=bgckF]'), mail = who?.dataset.hovercardId || '';
-    return { id: m.dataset.id, user: m.dataset.userId, human: (who?.dataset.memberId || '').startsWith('user/human'), name: who?.dataset.name || '', email: mail.includes('@') ? mail : '', at, text: body ? text(body).replace(/\n+$/, '') : '',
+    // an answer to an earlier message shows that message in a box of its own, with its writer above it
+    const box = body?.querySelector('[data-is-same-group-quote],[data-can-navigate-to-original-message]'); let quote = null;
+    if (box) { out = (n) => n.matches('[data-member-id][data-name]'); quote = { name: box.querySelector('[data-member-id][data-name]')?.dataset.name || '', text: text(box).trim() }; out = (n) => n === box; }
+    const words = body ? text(body).replace(/^\n+|\n+$/g, '') : ''; out = () => false;
+    return { id: m.dataset.id, user: m.dataset.userId, human: (who?.dataset.memberId || '').startsWith('user/human'), name: who?.dataset.name || '', email: mail.includes('@') ? mail : '', at, text: words, ...(quote ? { quote } : {}),
       files: attachments(m).map(({ name, type }) => ({ name, type })), gifs: [...m.querySelectorAll('img[src]')].map((e) => e.src).filter((u) => /^https:\/\/([\w-]+\.)*(tenor|giphy|klipy)\.com\//.test(u)).concat(picked(m)) };
   }).filter((m) => m.at);
 }

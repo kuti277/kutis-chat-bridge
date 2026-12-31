@@ -431,7 +431,11 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
     if (!text && !items.length) { db.log('error', 'הודעה מהצ\'אט לא זוהתה', `${l.name}: סוג הודעה שהגשר עוד לא מכיר`); return; }
     const mentions = [], words = text;
     if (l.is_group && text.includes('@')) text = splitTags(text, await wa.members(id).catch(() => [])).map((t) => { if (!t.id) return t.text; if (!mentions.includes(t.id)) mentions.push(t.id); return `@${t.id.split('@')[0]}`; }).join('');
-    const q = db.one('SELECT * FROM map WHERE chat_name=?', m.quotedMessageMetadata?.name || '') || (m.threadReply && db.one('SELECT * FROM map WHERE thread=? ORDER BY at LIMIT 1', m.thread?.name || '')) || null;
+    // the Chat window shows which message is answered only by its words, so the message is found by them
+    const said0 = m.quoted?.text ? [m.quoted.text, m.quoted.text.replace(/^\*[^*\n]+\*\n/, ''), `${bold(m.quoted.name)}\n${m.quoted.text}`].map((t) => snippet(t)).filter(Boolean) : [];
+    const byWords = said0.length ? db.one(`SELECT * FROM map WHERE wa=? AND snippet IN (${said0.map(() => '?').join(',')}) ORDER BY at DESC LIMIT 1`, id, ...said0) : null;
+    if (m.quoted && !byWords) text = [`> ${m.quoted.name ? `${cleanName(m.quoted.name)}: ` : ''}${snippet(m.quoted.text) || 'הודעה'}`, text].filter(Boolean).join('\n');
+    const q = db.one('SELECT * FROM map WHERE chat_name=?', m.quotedMessageMetadata?.name || '') || byWords || (m.threadReply && db.one('SELECT * FROM map WHERE thread=? ORDER BY at LIMIT 1', m.thread?.name || '')) || null;
     let quoted = q?.wa_id && !q.wa_id.startsWith('zip-') ? { key: { remoteJid: id, id: q.wa_id, fromMe: !!q.from_me, ...(l.is_group && !q.from_me ? { participant: JSON.parse(q.author || '[]').at(-1) } : {}) }, message: { conversation: q.snippet || 'הודעה' } } : undefined;
     const out = [], body = [head, text].filter(Boolean).join('\n');
     const captioned = items.findIndex((i) => !i.solo);
@@ -448,7 +452,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       const grp = settings().relay && db.one('SELECT grp FROM relay WHERE wa=?', id)?.grp; // the regular phone sees what was written in Chat too
       if (grp) { const gid = waId(`gc|${grp}|${mid}`), { mentions: _, ...same } = content; await deliver(grp, same, gid).then(() => remember(grp, gid, mid, true, [], content.text ?? content.caption ?? ''), (e) => db.log('error', 'קבוצה לטלפון שלי', e.message)); }
     }
-    said(l, { waId: waId(`${m.name}|${Math.max(0, out.findIndex((c) => c.text !== ''))}`), mine: isMe, author: name, text: words, quote: q ? { author: '', text: q.snippet } : null, files: items.map(asFile), at: Date.parse(m.createTime) || now(), past: !!m.past });
+    said(l, { waId: waId(`${m.name}|${Math.max(0, out.findIndex((c) => c.text !== ''))}`), mine: isMe, author: name, text: words, quote: q ? { author: '', text: q.snippet } : m.quoted ? { author: m.quoted.name, text: snippet(m.quoted.text) } : null, files: items.map(asFile), at: Date.parse(m.createTime) || now(), past: !!m.past });
   }
   const p2done = new Set();
 
@@ -546,6 +550,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (!a.attachmentDataRef || !fresh) { files.push({ ...meta, gone: true }); continue; }
       try { files.push({ ...meta, buf: await gc.download(a.attachmentDataRef.resourceName, SCREEN_FILE) }); } catch (e) { if (!e.permanent && p.tries < 3) throw e; files.push({ ...meta, gone: true }); }
     }
+    if (!quote && x.quoted) quote = { author: x.quoted.name, text: snippet(x.quoted.text) };
     hear(l, { waId: key, mine, author, text, quote, files, at, past: true, fill: true });
   }
   /** One earlier message of the chat as a letter: who wrote it, when, the words and the files. */

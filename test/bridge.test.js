@@ -86,6 +86,16 @@ test('replies keep their quote in both directions', async () => {
   await r.from({ extendedTextMessage: { text: 'תודה', contextInfo: { stanzaId: 'Q', participant: PN, quotedMessage: { conversation: 'שאלה' } } } }, { isGroup: true }); await r.settle();
   assert.equal(texts(r).at(-1), '*יוסי*\n> יוסי: שאלה\nתודה');
 });
+test('a reply read from the Chat window finds the answered message by its words', async () => {
+  const r = rig(); r.wa.names[PN] = 'יוסי';
+  await r.from({ conversation: 'שאלה' }, { id: 'Q', isGroup: true }); await r.settle();
+  r.g.say('spaces/S1', { text: 'תשובה', quoted: { name: 'גשר', text: '*יוסי*\nשאלה' } }); await r.settle(); // the way Chat shows a message the bridge wrote there
+  assert.equal(r.wa.sent[0].quoted.key.id, 'Q'); assert.equal(r.wa.sent[0].content.text, '*דנה כהן*\nתשובה');
+  r.g.say('spaces/S1', { text: 'ועוד', quoted: { name: 'דנה כהן', text: 'תשובה' } }); await r.settle(); // an answer to a message that was written in Chat
+  assert.equal(r.wa.sent[1].quoted.key.id, r.wa.sent[0].id); assert.equal(r.wa.sent[1].quoted.key.fromMe, true);
+  r.g.say('spaces/S1', { text: 'מה?', quoted: { name: 'רות', text: 'הודעה ישנה שהגשר לא מכיר' } }); await r.settle();
+  assert.equal(r.wa.sent[2].quoted, undefined); assert.match(r.wa.sent[2].content.text, /\n> רות: הודעה ישנה שהגשר לא מכיר\nמה\?$/);
+});
 test('edits and deletions follow, but only by the original writer', async () => {
   const r = rig(); await r.from({ conversation: 'טעות' }, { id: 'E', isGroup: true }); await r.settle();
   const edit = (t) => ({ protocolMessage: { type: 14, key: { id: 'E' }, editedMessage: { conversation: t } } });

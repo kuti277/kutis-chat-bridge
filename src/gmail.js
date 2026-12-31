@@ -216,7 +216,7 @@ export function createGmail({ db, dir, screen = null, args = ['--headless=new', 
       if (top || late === 1) here = '';
       for (const m of all.values()) if (m.human && m.name) db.run('INSERT INTO members VALUES(?,?,?,?) ON CONFLICT(space,id) DO UPDATE SET name=excluded.name, email=excluded.email', space, m.user, m.name, m.email);
       return [...all.values()].filter((m) => m.at > from).sort((a, b) => a.at - b.at).map((m) => ({
-        name: `${space}/messages/${m.id}`, createTime: new Date(m.at).toISOString(), sender: { name: `users/${m.user}`, displayName: m.name, type: m.human ? 'HUMAN' : 'BOT' }, text: m.text,
+        name: `${space}/messages/${m.id}`, createTime: new Date(m.at).toISOString(), sender: { name: `users/${m.user}`, displayName: m.name, type: m.human ? 'HUMAN' : 'BOT' }, text: m.text, ...(m.quote ? { quoted: m.quote } : {}),
         ...(MARK.test(m.text) ? { clientAssignedMessageId: OWN_ID } : {}),
         attachment: m.files.map((f, i) => ({ contentName: f.name, contentType: TYPES[f.name.split('.').at(-1).toLowerCase()] || f.type || '', attachmentDataRef: { resourceName: `${space}/${m.id}/${i}` } })), attachedGifs: m.gifs.map((uri) => ({ uri })),
       }));
