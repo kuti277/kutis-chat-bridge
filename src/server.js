@@ -28,14 +28,14 @@ const HOME = process.env.KUTIS_HOME || join(homedir(), 'KUTIS-Chat-Bridge');
 const VERSION = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 /** What answers at the open door: the messages screen and nothing of the settings. */
-const DOOR = new Set(['/health', '/m', '/m.js', '/m.css', '/sw.js', '/manifest.json', '/icon.svg', '/icon-192.png', '/icon-512.png']);
+const DOOR = new Set(['/health', '/m', '/m.js', '/m.css', '/sw.js', '/manifest.json', '/icon.svg', '/icon-192.png', '/icon-512.png', '/logo.webp', '/logo-bg.webp']);
 const NO_BOX = 'תיבת המייל של הגשר לא מוגדרת. מגדירים אותה בהגדרות';
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/manifest+json', '.png': 'image/png' };
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/manifest+json', '.png': 'image/png', '.webp': 'image/webp' };
 const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, history: true, relay: false, relayGroups: false, chatGroups: true, relayPhone: '', myName: '', members: [] };
 const MAX_EXPORT = 2 * 1024 ** 3, MAX_LINES = 10_000;
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
 
-export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail, mailEvery = 20_000, appPort = null, mailFactory = createMail, mx = resolveMx } = {}) {
+export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail, mailEvery = 20_000, appPort = null, mailFactory = createMail, mx = resolveMx, meetFactory = createMeet } = {}) {
   const local = LOOPBACK.has(host);
   // a server installed without a password asks the first visitor to choose one; until then it does nothing else
   if (!local && !setup && password.length < 10) throw new Error('בהפעלה בשרת חובה להגדיר ADMIN_PASSWORD באורך 10 תווים לפחות');
@@ -61,7 +61,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   const gc = new Proxy({}, { get: (_, key) => (mode() === 'browser' ? gmail : official)[key] });
   const mail = mailFactory({ db });
   bridge = createBridge({ db, wa, gc, mail, keep, hear: (l, e) => app.hear(l, e), settings: () => (mode() === 'browser' ? { ...settings, members: [] } : settings) });
-  meet = createMeet({ db, browser: chrome, ready: () => mode() === 'browser' && gmail.ready(), me: () => db.get('m_account', null)?.name || '', tell: (m, text) => wa.send(m.raw.key.remoteJid, { text }, {}), mail: (m) => mail.post(m, (e) => db.log('error', 'מייל', e.message)) });
+  meet = meetFactory({ db, browser: chrome, ready: () => mode() === 'browser' && gmail.ready(), me: () => db.get('m_account', null)?.name || '', tell: (m, text) => wa.send(m.raw.key.remoteJid, { text }, {}), mail: (m) => new Promise((ok, no) => { mail.post(m, (e) => { db.log('error', 'מייל', e.message); no(e); }).then(ok); }), mailReady: () => mail.configured() });
   let reading = false; // a letter that answers no WhatsApp chat is a conversation of its own in the messages screen
   const readMailbox = async () => { if (reading || !mail.configured() || !settings.active) return; reading = true; try { await mail.poll((m) => meet.mailed(m) || bridge.fromMail(m) || (m.from !== mail.status()?.user && app.mailIn(m))); } finally { reading = false; } };
   const mailTimer = setInterval(() => { readMailbox().catch((e) => db.log('error', 'מייל', e.message)); }, mailEvery); mailTimer.unref();
@@ -227,6 +227,12 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       if (b.pass || (b.user && !same)) await api['POST mail']({ ...(same ? { smtpHost: old.smtpHost, smtpPort: old.smtpPort, imapHost: old.imapHost, imapPort: old.imapPort } : {}), name: old?.name || '', ...b });
       return { mail: mail.status()?.user || '', relay: !!settings.relayPhone };
     }),
+    // a Google Meet call from a chat: the bridge makes the call in its own Google account, and the link goes to the chat like any message
+    'POST app/call': (b) => bad(async () => {
+      const id = String(b.wa); if (!id.startsWith('mail:') && !db.one('SELECT 1 FROM links WHERE wa=?', id)) throw new Error('השיחה לא נמצאה');
+      if (!id.startsWith('mail:') && !wa.ready()) throw new Error('הוואטסאפ של הגשר לא מחובר כרגע'); // before a call is made that nobody would hear of
+      const url = `https://meet.google.com/${await meet.newCall()}`; await api['POST app/send']({ wa: id, text: `📞 שיחת Google Meet, נכנסים כאן:\n${url}` }); return { url };
+    }),
     // a new chat by what was typed. A number: its WhatsApp is looked up, and the chat opens under the number. An address: a WhatsApp group under the address, and the address gets the group by mail
     'POST app/new': (b) => bad(async () => {
       const to = String(b.to || '').trim(); if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל');
@@ -341,7 +347,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       const fn = api[`${req.method} ${path.slice(5)}`]; if (!fn) throw new Fail(404, 'לא נמצא');
       return send(200, (await fn(req.method === 'POST' ? await body(req) : Object.fromEntries(u.searchParams))) ?? {});
     }
-    const file = { '/': 'index.html', '/app.js': 'app.js', '/meet.js': 'meet.js', '/style.css': 'style.css', '/icon.svg': 'icon.svg', '/m': 'm.html', '/m.js': 'm.js', '/m.css': 'm.css', '/sw.js': 'sw.js', '/manifest.json': 'manifest.json', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', ...(local ? {} : { '/screen.html': 'screen.html', '/screen.js': 'screen.js' }) }[path] || (path.startsWith('/viewer/') && !local && signedIn(req) ? screen.file(path.slice(8)) : '');
+    const file = { '/': 'index.html', '/app.js': 'app.js', '/meet.js': 'meet.js', '/style.css': 'style.css', '/icon.svg': 'icon.svg', '/m': 'm.html', '/m.js': 'm.js', '/m.css': 'm.css', '/sw.js': 'sw.js', '/manifest.json': 'manifest.json', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/logo.webp': 'logo.webp', '/logo-bg.webp': 'logo-bg.webp', ...(local ? {} : { '/screen.html': 'screen.html', '/screen.js': 'screen.js' }) }[path] || (path.startsWith('/viewer/') && !local && signedIn(req) ? screen.file(path.slice(8)) : '');
     if (!file || req.method !== 'GET') throw new Fail(404, 'לא נמצא');
     res.writeHead(200, { 'content-type': `${TYPES[extname(file)]}; charset=utf-8`, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'" });
     res.end(await readFile(resolve(root, 'public', file)));

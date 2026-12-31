@@ -8,7 +8,7 @@ import { parse, addressOf, HELP, SMALL } from './commands.js';
 
 /** Chrome is started with this, so that showing the browser tab to a call never opens a window that asks which tab. */
 export const FLAGS = [`--auto-select-tab-capture-source-by-title=${TITLE}`, '--autoplay-policy=no-user-gesture-required']; // the second one lets a site's video start with its sound, with nobody there to press on it
-const DEFAULTS = { on: false, room: '', allow: [], sites: {}, search: 'https://duckduckgo.com/?q=', view: 'phone', code: false, ask: 'all', adult: false, words: [], lists: [], profiles: [] }; // adult, allow, lists and words are the general profile; `profiles` holds the others
+const DEFAULTS = { on: false, room: '', allow: [], sites: {}, search: 'https://duckduckgo.com/?q=', view: 'phone', code: false, ask: 'all', auto: true, adult: false, words: [], lists: [], profiles: [] }; // adult, allow, lists and words are the general profile; `profiles` holds the others
 const MAX_ROOMS = 3, WANT = 300_000, MAX_GUESTS = 8, WRONG = 5, LOCKED = 600_000, GONE_AFTER = 30_000, WORD = /^(?:דפדפן|browser)$/i;
 export const codeOf = (text) => /(?:^|meet\.google\.com\/|\s)([a-z]{3}-[a-z]{4}-[a-z]{3})(?:$|[?\s/])/i.exec(String(text || '').trim())?.[1].toLowerCase() || '';
 const YES = /^(?:כן(?: כן)?|נכון|בטח|אישור|אשר|יאללה|אוקיי?|בסדר|חפש|תחפש)$/, NO = /^(?:לא(?: לא)?|לא נכון|בטל|ביטול|עזוב|טעות)$/, ALONE = /^(?:אני )?לבד(?: בחדר)?$/, NOT_ALONE = /^(?:אני )?לא לבד(?: בחדר)?$/;
@@ -26,13 +26,13 @@ export function shareBrowser(browser) {
  * The browser people use through a Google Meet call. The bridge waits inside each call it was given; when someone who
  * is on the list comes in, a browser tab is opened for them and shown to the call, and what they write or say drives it.
  */
-export function createMeet({ db, browser, ready = () => true, me = () => '', tell = null, mail = null, passFor = 900_000, urlOf = (code) => `https://meet.google.com/${code}?hl=en`, makeRoom = createRoom, makePilot = createPilot, newUrl = 'https://meet.google.com/new?hl=en', guard = null, family = createFamily(), every = 900, stable = 1300, watchEvery = 5000, goneAfter = GONE_AFTER, calm = 8000 }) {
+export function createMeet({ db, browser, ready = () => true, me = () => '', tell = null, mail = null, mailReady = () => !!mail, passFor = 900_000, urlOf = (code) => `https://meet.google.com/${code}?hl=en`, makeRoom = createRoom, makePilot = createPilot, newUrl = 'https://meet.google.com/new?hl=en', guard = null, family = createFamily(), every = 900, stable = 1300, watchEvery = 5000, goneAfter = GONE_AFTER, calm = 8000, linkEvery = 700 }) {
   db.run('CREATE TABLE IF NOT EXISTS meet_users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT, room TEXT, view TEXT, on_ INTEGER DEFAULT 1, at INTEGER, last_at INTEGER DEFAULT 0, used INTEGER DEFAULT 0)');
   // span: for how many minutes a code is good, counted from its first use. until: when that ends. once: good for one entry. spent: that entry was made
   db.run('CREATE TABLE IF NOT EXISTS meet_lists(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, at INTEGER)'); db.run('CREATE TABLE IF NOT EXISTS meet_block(list INTEGER, host TEXT, PRIMARY KEY(list, host)) WITHOUT ROWID');
-  for (const col of ['profile INTEGER DEFAULT 0', 'email TEXT', 'code TEXT', 'span INTEGER DEFAULT 0', 'until INTEGER DEFAULT 0', 'once INTEGER DEFAULT 0', 'spent INTEGER DEFAULT 0']) { try { db.run(`ALTER TABLE meet_users ADD COLUMN ${col}`); } catch { /* the column is already there */ } }
-  let settings = { ...DEFAULTS, ...db.get('meet', {}) }, timer = null, watcher = null, busy = false, problem = '', stopped = false, up = 0;
-  const sessions = new Map(), strangers = new Map(), wanted = new Map(), passed = new Map(), passes = new Map(), mailedAt = new Map(); // passes: a code sent by mail, good for one entry and for a short while. mailedAt: when each address was last answered // wanted: whose own call to be in, and until when. passed: who has just proved who they are on the way to their own call
+  for (const col of ['profile INTEGER DEFAULT 0', 'email TEXT', 'code TEXT', 'span INTEGER DEFAULT 0', 'until INTEGER DEFAULT 0', 'once INTEGER DEFAULT 0', 'spent INTEGER DEFAULT 0', 'sent INTEGER DEFAULT 0']) { try { db.run(`ALTER TABLE meet_users ADD COLUMN ${col}`); } catch { /* the column is already there */ } }
+  let settings = { ...DEFAULTS, ...db.get('meet', {}) }, timer = null, watcher = null, busy = false, problem = '', stopped = false, up = 0, making = false;
+  const sessions = new Map(), strangers = new Map(), wanted = new Map(), passed = new Map(), passes = new Map(), mailedAt = new Map(), tryAt = new Map(), fails = new Map(); // passes: a code sent by mail, good for one entry and for a short while. mailedAt: when each address was last answered // wanted: whose own call to be in, and until when. passed: who has just proved who they are on the way to their own call
   const gate = guard || createGuard(); // nothing from the owner's own network. What each person may see on the internet is their profile's business
   const general = () => ({ id: 0, name: 'כללי', adult: !!settings.adult, only: settings.allow || [], lists: settings.lists || [], words: settings.words || [] }), profiles = () => [general(), ...(settings.profiles || [])];
   const profileOf = (uid) => { const u = users().find((x) => x.id === uid); return profiles().find((x) => x.id === (u?.profile || 0)) || general(); };
@@ -40,7 +40,7 @@ export function createMeet({ db, browser, ready = () => true, me = () => '', tel
   const inLists = (host, ids) => { const set = ids.map(Number).filter(Number.isInteger).join(','); if (!set) return false; for (let h = String(host).replace(/^www\./, ''); h.includes('.'); h = h.slice(h.indexOf('.') + 1)) if (db.one(`SELECT 1 AS x FROM meet_block WHERE host=? AND list IN (${set}) LIMIT 1`, h)) return true; return false; };
   let filterOk = null, filterAt = 0; const probe = () => { if (Date.now() - filterAt < 60_000 || !family?.works) return; filterAt = Date.now(); family.works().then((ok) => { filterOk = ok; }, () => { filterOk = false; }); };
   const log = (level, detail) => db.log(level, 'דפדפן בשיחה', detail);
-  const users = () => db.all('SELECT id, name, phone, room, view, on_, last_at, used, code, span, until, once, spent, email, profile FROM meet_users ORDER BY name');
+  const users = () => db.all('SELECT id, name, phone, room, view, on_, last_at, used, code, span, until, once, spent, email, profile, sent FROM meet_users ORDER BY name');
   /** A code nobody else has. Six digits: short enough to say on the phone, and five wrong tries lock the person out for a while. */
   const newCode = () => { for (;;) { const c = String(randomInt(100000, 1000000)); if (!users().some((u) => u.code === c) && !passes.has(c)) return c; } };
   /** Which calls to wait in: the shared one, and the own call of every person who has one. */
@@ -168,6 +168,40 @@ export function createMeet({ db, browser, ready = () => true, me = () => '', tel
     return undefined;
   }
 
+  /** A new call, made in the bridge's own Google account. One at a time: each is a tab that goes through Meet's "new meeting" page. */
+  async function newCall() {
+    if (making) throw new Error('קישור אחר נוצר ממש עכשיו. אפשר לנסות שוב בעוד רגע');
+    if (!ready() || !browser.running()) throw new Error('גוגל לא מחובר כרגע, ולכן אי אפשר ליצור שיחה. אפשר ליצור אותה ב-Google Meet ולהדביק כאן את הקישור');
+    making = true; let code = '';
+    try {
+      const room = makeRoom({ browser, url: newUrl, me: me(), log });
+      try { await room.start(); for (let i = 0; i < 60 && !code; i++) { await new Promise((r) => { setTimeout(r, linkEvery); }); const st = await room.state(); code = codeOf(`meet.google.com${st.path || ''}`); if (!code && st.lobby && i % 6 === 2) await room.join(); } } finally { await room.stop().catch(() => {}); }
+    } finally { making = false; }
+    if (!code) throw new Error('לא הצלחתי ליצור שיחה חדשה. אפשר ליצור אותה ב-Google Meet ולהדביק כאן את הקישור');
+    return code;
+  }
+  const forHow = (min) => (min < 60 ? `${min} דקות` : min < 120 ? 'שעה' : min < 1440 ? `${Math.round(min / 60)} שעות` : min < 2880 ? 'יום' : `${Math.round(min / 1440)} ימים`);
+  /** The mail that tells a person they were let in: the link of their call, and their code. It goes to the address on the list and nowhere else. */
+  function send(u) {
+    const room = u.room || settings.room;
+    if (!mail || !mailReady()) throw new Error('תיבת המייל של הגשר לא מוגדרת, ולכן אי אפשר לשלוח'); if (!u.email) throw new Error('אין למשתמש הזה כתובת מייל'); if (!room) throw new Error('עוד אין קישור לשלוח'); if (over(u)) throw new Error('תוקף הקוד של המשתמש הזה פג. "קוד חדש" מתחיל אותו מחדש');
+    let text = `שלום ${u.name},\n\nאושר לך דפדפן דרך Google Meet.\nהקישור שלך:\nhttps://meet.google.com/${room}\n`;
+    if (settings.code) text += `\nקוד ההפעלה שלך: ${u.code}\n${u.span && !u.until ? `הקוד טוב ל${forHow(u.span)}, מהרגע שכותבים אותו בפעם הראשונה.\n` : ''}${u.until ? `הקוד בתוקף עד ${clock(u.until)}.\n` : ''}${u.once ? 'הקוד טוב לכניסה אחת.\n' : ''}נכנסים לקישור, וכותבים את הקוד בצ'אט של השיחה.\n`;
+    else text += '\nנכנסים לקישור, והדפדפן מוצג על המסך.\n';
+    text += '\nאם הדפדפן לא מופיע אחרי חצי דקה, עונים למייל הזה במילה אחת: דפדפן\n';
+    db.run('UPDATE meet_users SET sent=? WHERE id=?', Date.now(), u.id); if (u.room) wanted.set(u.id, Date.now() + WANT);
+    Promise.resolve().then(() => mail({ to: u.email, subject: 'הדפדפן שלך', text: `${text}\nקותיס מערכות תקשורת`, refs: [] })).catch((e) => { db.run('UPDATE meet_users SET sent=0 WHERE id=?', u.id); tryAt.set(`s${u.id}`, Date.now() + 600_000); log('error', `המייל עם הקישור לא נשלח: ${e.message}`); });
+    log('info', `נשלחו במייל קישור וקוד: ${u.name}`);
+  }
+  /** With automatic links on, nobody pastes anything: each person who is let in gets a call of their own, and the link and the code go to their mail. */
+  function auto() {
+    const now = Date.now(), list = users().filter((u) => u.on_ && !over(u));
+    if (mail && mailReady()) for (const u of list) if (u.email && u.room && !u.sent && now >= (tryAt.get(`s${u.id}`) || 0)) { try { send(u); } catch (e) { tryAt.set(`s${u.id}`, now + 600_000); log('error', e.message); } }
+    const u = !making && ready() && browser.running() && list.find((x) => !x.room && now >= (tryAt.get(x.id) || 0)); if (!u) return;
+    newCall().then((code) => { tryAt.delete(u.id); fails.delete(u.id); if (!users().some((x) => x.id === u.id && !x.room)) return; db.run('UPDATE meet_users SET room=?, sent=0 WHERE id=?', code, u.id); log('info', `נוצר קישור אישי עבור ${u.name}`); },
+      (e) => { const n = (fails.get(u.id) || 0) + 1; fails.set(u.id, n); tryAt.set(u.id, Date.now() + Math.min(1_800_000, 60_000 * 2 ** (n - 1))); if (n === 1) log('error', `לא נוצר קישור עבור ${u.name}: ${e.message}`); });
+  }
+
   async function watch() {
     if (!browser.running()) up = 0; else up ||= Date.now(); // the Chat side takes the first tab of a Chrome that has just started; the calls open only after it has
     const want = settings.on && !stopped && ready() && up && Date.now() - up >= calm ? rooms() : new Map();
@@ -178,6 +212,7 @@ export function createMeet({ db, browser, ready = () => true, me = () => '', tel
       const s = { code, owner, room, pilot: null, user: null, rest: false, primed: false, seen: new Set(), cap: new Map(), granted: new Map(), asked: new Set(), here: new Map(), tries: new Map(), people: [], state: 'joining', next: 0, fails: 0, lastKnown: 0 };
       try { await room.start(); sessions.set(code, s); } catch (e) { log('error', `השיחה ${code} לא נפתחה: ${e.message}`); }
     }
+    if (settings.on && settings.auto && !stopped && up && Date.now() - up >= calm) auto();
   }
   async function turn() {
     if (busy) return; busy = true;
@@ -188,7 +223,7 @@ export function createMeet({ db, browser, ready = () => true, me = () => '', tel
   const hosts = (v) => { const lines = (Array.isArray(v) ? v : String(v || '').split(/[\n,;]+/)).map((x) => String(x).trim()).filter(Boolean), bad = lines.find((x) => !hostOf(x)); if (bad) throw new Error(`כתובת לא תקינה: ${bad}`); return [...new Set(lines.map(hostOf))].slice(0, 300); };
   const wordsOf = (v) => [...new Set((Array.isArray(v) ? v : String(v || '').split(/[\n,;]+/)).map((x) => String(x).replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 40)).filter(Boolean))].slice(0, 500);
   const api = {
-    'GET meet': () => (probe(), { settings: clean(settings), profiles: profiles(), lists: lists(), filter: filterOk, users: users(), available: browser.available(), ready: ready() && browser.running(), problem, strangers: [...strangers].filter(([, at]) => Date.now() - at < 600_000).map(([name]) => name).reverse(),
+    'GET meet': () => (probe(), { settings: clean(settings), profiles: profiles(), lists: lists(), filter: filterOk, mail: !!mail && !!mailReady(), making, users: users(), available: browser.available(), ready: ready() && browser.running(), problem, strangers: [...strangers].filter(([, at]) => Date.now() - at < 600_000).map(([name]) => name).reverse(),
       calls: [...rooms()].map(([code, owner]) => { const s = sessions.get(code); return { code, owner, state: s?.state || 'off', people: s?.people || [], user: s?.user?.name || '' }; }) }),
     'POST meet/settings': (b) => {
       const s = { ...settings };
@@ -196,7 +231,8 @@ export function createMeet({ db, browser, ready = () => true, me = () => '', tel
       if ('room' in b) { s.room = codeOf(b.room); if (String(b.room).trim() && !s.room) throw new Error('זה לא קישור של Google Meet. הוא נראה כך: meet.google.com/abc-defg-hij'); }
       if ('view' in b) s.view = b.view === 'wide' ? 'wide' : 'phone';
       if ('ask' in b) s.ask = b.ask === 'list' ? 'list' : 'all';
-      if ('code' in b) { s.code = !!b.code; if (s.code) for (const u of users()) if (!u.code) db.run('UPDATE meet_users SET code=? WHERE id=?', newCode(), u.id); }
+      if ('auto' in b) s.auto = !!b.auto;
+      if ('code' in b) { s.code = !!b.code; if (s.code) for (const u of users()) if (!u.code) db.run('UPDATE meet_users SET code=? WHERE id=?', newCode(), u.id); if (s.code && !settings.code) db.run('UPDATE meet_users SET sent=0'); } // codes have just come into use: everyone is told theirs
       if ('allow' in b) s.allow = hosts(b.allow);
       if ('sites' in b) { const out = {}; for (const line of String(b.sites).split('\n').map((x) => x.trim()).filter(Boolean)) { const [name, ...rest] = line.split('='), url = addressOf(rest.join('=').trim()); if (!name.trim() || !url) throw new Error(`שורה לא תקינה: ${line}. כותבים כך: שם = כתובת`); out[name.trim()] = url; } s.sites = out; }
       if ('search' in b) { const u = String(b.search || '').trim(); if (u && !/^https:\/\/[^\s]+[=/]$/.test(u)) throw new Error('כתובת החיפוש צריכה להתחיל ב-https ולהסתיים ב-='); s.search = u || DEFAULTS.search; }
@@ -212,18 +248,19 @@ export function createMeet({ db, browser, ready = () => true, me = () => '', tel
       if (b.code && b.code !== 'new' && !/^\d{4,8}$/.test(given)) throw new Error('קוד הפעלה הוא 4 עד 8 ספרות'); if (given && users().some((u) => u.code === given && u.id !== Number(b.id))) throw new Error('הקוד הזה כבר שייך למשתמש אחר');
       const code = b.code === 'new' ? newCode() : given || old?.code || newCode();
       const span = 'span' in b ? Math.min(525_600, Math.max(0, Math.round(Number(b.span) || 0))) : old?.span || 0, once = 'once' in b ? (b.once ? 1 : 0) : old?.once || 0, fresh = !old || code !== old.code || span !== old.span || once !== old.once; // a new code or new terms start from the beginning
-      if (b.id) db.run('UPDATE meet_users SET name=?, phone=?, room=?, view=?, on_=?, code=?, span=?, once=?, until=?, spent=?, email=?, profile=? WHERE id=?', name, phone, room, view, b.on === false ? 0 : 1, code, span, once, fresh ? 0 : old.until, fresh ? 0 : old.spent, email, profile, Number(b.id));
+      if (b.id) db.run('UPDATE meet_users SET name=?, phone=?, room=?, view=?, on_=?, code=?, span=?, once=?, until=?, spent=?, email=?, profile=?, sent=? WHERE id=?', name, phone, room, view, b.on === false ? 0 : 1, code, span, once, fresh ? 0 : old.until, fresh ? 0 : old.spent, email, profile, old && room === (old.room || '') && email === (old.email || '') && !(settings.code && code !== old.code) ? old.sent || 0 : 0, Number(b.id)); // a new link, a new address or a new code is news for the person: it is sent again
       else db.run('INSERT INTO meet_users(name, phone, room, view, on_, at, code, span, once, email, profile) VALUES(?,?,?,?,1,?,?,?,?,?,?)', name, phone, room, view, Date.now(), code, span, once, email, profile);
       strangers.delete(name); return { users: users() };
     },
     /** A call of the person's own, made in the bridge's Google account, so that their browser is theirs alone. */
     'POST meet/user/room': async (b) => {
-      const u = users().find((x) => x.id === Number(b.id)); if (!u) throw new Error('המשתמש לא נמצא'); if (!ready() || !browser.running()) throw new Error('גוגל לא מחובר כרגע, ולכן אי אפשר ליצור שיחה. אפשר ליצור אותה ב-Google Meet ולהדביק כאן את הקישור');
-      const room = makeRoom({ browser, url: newUrl, me: me(), log }); let code = '';
-      try { await room.start(); for (let i = 0; i < 60 && !code; i++) { await new Promise((r) => { setTimeout(r, 700); }); const st = await room.state(); code = codeOf(`meet.google.com${st.path || ''}`); if (!code && st.lobby && i % 6 === 2) await room.join(); } } finally { await room.stop().catch(() => {}); }
-      if (!code) throw new Error('לא הצלחתי ליצור שיחה חדשה. אפשר ליצור אותה ב-Google Meet ולהדביק כאן את הקישור');
-      db.run('UPDATE meet_users SET room=? WHERE id=?', code, u.id); log('info', `נוצרה שיחה אישית עבור ${u.name}`); return { users: users() };
+      const u = users().find((x) => x.id === Number(b.id)); if (!u) throw new Error('המשתמש לא נמצא');
+      const code = await newCall(); db.run('UPDATE meet_users SET room=?, sent=0 WHERE id=?', code, u.id); log('info', `נוצרה שיחה אישית עבור ${u.name}`); return { users: users() };
     },
+    /** The shared call, made by the bridge itself instead of being pasted. */
+    'POST meet/room/new': async () => { const code = await newCall(); settings = { ...settings, room: code }; db.set('meet', settings); log('info', 'נוצר קישור משותף חדש'); return clean(settings); },
+    /** The link and the code, to the person's mail, now. */
+    'POST meet/user/send': (b) => { const u = users().find((x) => x.id === Number(b.id)); if (!u) throw new Error('המשתמש לא נמצא'); if (Date.now() - (u.sent || 0) < 60_000) throw new Error('נשלח ממש עכשיו. אפשר לשלוח שוב בעוד דקה'); send(u); return { users: users() }; },
     /** A profile says what a person may see: adult content off, only certain sites, block lists, words that are not searched. Number 0 is the general one. */
     'POST meet/profile': (b) => {
       const fresh = !('id' in b), id = Number(b.id) || 0, st = { ...settings, profiles: [...(settings.profiles || [])] };
@@ -253,7 +290,7 @@ export function createMeet({ db, browser, ready = () => true, me = () => '', tel
   };
 
   return {
-    api, users, sessions, watch, turn, browser,
+    api, users, sessions, watch, turn, browser, newCall,
     settings: () => settings,
     /**
      * A mail from the address of someone on the list, whose subject or first line is the word "דפדפן": the answer, to that

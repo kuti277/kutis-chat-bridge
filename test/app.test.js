@@ -150,7 +150,7 @@ test('the messages screen over the server: pages, chats, sending with a file, th
   const post = (u, b, h = {}) => fetch(u, { method: 'POST', headers: { 'content-type': 'application/json', ...h }, body: JSON.stringify(b) }), G = '1@g.us';
   let s = await boot();
   try {
-    for (const [path, type] of [['/m', 'text/html'], ['/m.js', 'text/javascript'], ['/m.css', 'text/css'], ['/sw.js', 'text/javascript'], ['/manifest.json', 'application/manifest+json'], ['/icon-192.png', 'image/png'], ['/icon-512.png', 'image/png']]) { const res = await fetch(s.url + path); assert.equal(res.status, 200, path); assert.match(res.headers.get('content-type'), new RegExp(type.replace('+', '\\+')), path); await res.arrayBuffer(); }
+    for (const [path, type] of [['/m', 'text/html'], ['/m.js', 'text/javascript'], ['/m.css', 'text/css'], ['/sw.js', 'text/javascript'], ['/manifest.json', 'application/manifest+json'], ['/icon-192.png', 'image/png'], ['/icon-512.png', 'image/png'], ['/logo.webp', 'image/webp'], ['/logo-bg.webp', 'image/webp']]) { const res = await fetch(s.url + path); assert.equal(res.status, 200, path); assert.match(res.headers.get('content-type'), new RegExp(type.replace('+', '\\+')), path); await res.arrayBuffer(); }
     assert.match(await (await fetch(`${s.url}/m`)).text(), /קותיס מערכות תקשורת/);
     s.db.set('g_client', { id: 'c', secret: 's' }); s.db.set('g_token', 'r'); s.db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'א' });
     await s.bridge.fromWhatsApp({ ids: [G], id: 'LIVE', fromMe: false, authors: ['9@lid'], author: 'דנה', isGroup: true, chatName: 'משפחה', at: Date.now(), raw: { key: { id: 'LIVE', remoteJid: G }, message: { conversation: 'שלום' } } }); await s.bridge.idle();
@@ -233,6 +233,23 @@ test('a new chat by what is typed: a number is looked up in WhatsApp, an address
   } finally { await s.close(); await m.close?.(); rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
+test('a Meet call from a chat: the bridge makes the call, and its link goes to the chat as the owner\'s words; nothing is made for a chat that is not there', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kcb-call-')), w = fakeWa(), g = fakeGoogle(); let made = 0, fail = '';
+  const meetFactory = () => ({ api: {}, heard() {}, mailed: () => false, start() {}, async stop() {}, async newCall() { if (fail) throw new Error(fail); made += 1; return 'abc-defg-hij'; } });
+  const s = await startServer({ port: 0, data: dir, waFactory: () => w, googleFetch: g.fetch, mailEvery: 3_600_000, meetFactory }), url = `http://127.0.0.1:${s.port}`;
+  const j = async (path, body) => { const r = await fetch(`${url}/api/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return { status: r.status, ...await r.json() }; };
+  try {
+    s.db.set('g_client', { id: 'c', secret: 's' }); s.db.set('g_token', 'r'); s.db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'אני' });
+    await j('settings', { active: true }); await j('wa/connect', {}); w.numbers = ['972501234567'];
+    const opened = await j('app/new', { to: '050-1234567' }); assert.equal(opened.status, 200, JSON.stringify(opened));
+    assert.match((await j('app/call', { wa: 'nobody@s.whatsapp.net' })).error, /השיחה לא נמצאה/); assert.equal(made, 0, 'no call is made for a chat that is not there');
+    fail = 'גוגל לא מחובר כרגע'; const before = w.sent.length; assert.match((await j('app/call', { wa: opened.wa })).error, /גוגל לא מחובר/); assert.equal(w.sent.length, before, 'and nothing is sent when no call was made'); fail = '';
+    assert.deepEqual(await j('app/call', { wa: opened.wa }), { status: 200, url: 'https://meet.google.com/abc-defg-hij' }); assert.equal(made, 1);
+    for (let i = 0; i < 40 && w.sent.length === before; i++) await new Promise((r) => { setTimeout(r, 50); });
+    assert.match(w.sent.at(-1).content.text, /meet\.google\.com\/abc-defg-hij/, 'the link reaches WhatsApp');
+    const shown = await (await fetch(`${url}/api/app/messages?wa=${encodeURIComponent(opened.wa)}`)).json(); assert.ok(shown.some((x) => x.mine && /abc-defg-hij/.test(x.text)), 'and it is in the screen, as the owner\'s');
+  } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
+});
 test('a sign-in that is in use does not run out, and one that is left alone does', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'kcb-stay-')), s = await startServer({ port: 0, data: dir, host: '0.0.0.0', password: 'long-enough-pw', waFactory: () => fakeWa(), googleFetch: fakeGoogle().fetch, mailEvery: 3_600_000 }), url = `http://127.0.0.1:${s.port}`, DAY = 86_400_000, t0 = Date.now();
   try {

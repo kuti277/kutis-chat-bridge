@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the window shows in the moment before the messages screen is drawn: the logo on a quiet page. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item><color android:color="#F4F6F8" /></item>
+    <item android:drawable="@drawable/logo" android:gravity="center" android:width="260dp" android:height="120dp" />
+</layer-list>

@@ -110,6 +110,15 @@ function go(wa, push = true) {
 }
 
 /** A new chat by what is typed: a phone number or a mail address. The bridge checks it, opens what fits, and says what it opened. */
+/** A Google Meet call from the open chat: asked first, because the link goes to everybody in it. */
+function call() {
+  const id = now; if (!id) return;
+  const close = sheet('שיחת Meet', el('p', {}, 'נוצרת שיחת Google Meet חדשה, והקישור שלה נשלח לכל מי שבשיחה הזאת. זה לוקח עד חצי דקה.'), form('להתחיל שיחה', 'יוצר שיחה…', async () => {
+    const r = await api('app/call', { wa: id }); close(); await load().catch(() => {});
+    sheet('השיחה מוכנה', el('p', {}, 'הקישור נשלח לשיחה.'), el('a', { className: 'getapp', href: r.url, target: '_blank', rel: 'noopener' }, 'כניסה לשיחה'));
+    if (window.KutisApp) location.href = r.url; // in the phone app the call opens at once, in Meet
+  }));
+}
 function newChat() {
   const to = el('input', { id: 'nTo', dir: 'ltr', required: true, autocomplete: 'off', autocapitalize: 'none', inputMode: 'email', placeholder: '050-1234567 / name@example.com' });
   const said = (r) => (r.old ? 'השיחה הזאת כבר קיימת' : r.kind === 'phone' ? "למספר יש וואטסאפ. נפתח צ'אט חדש" : r.kind === 'mail' ? 'נפתחה קבוצה בוואטסאפ, ונשלח מייל ראשון לכתובת' : 'נפתחה שיחת מייל. כדי שתיפתח גם קבוצה בוואטסאפ, כותבים בהגדרות את המספר הרגיל שלך');
@@ -232,9 +241,9 @@ async function bell() {
 function login(setup) {
   if (signedOut) return; signedOut = true;
   if (setup) { location.href = '/'; return; }
-  const p = el('input', { type: 'password', autocomplete: 'current-password', id: 'pw', 'aria-label': 'סיסמת הגשר' });
-  document.body.replaceChildren(el('form', { className: 'login', onsubmit: async (e) => { e.preventDefault(); try { const r = await fetch('/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: p.value }) }); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'שגיאה'); location.reload(); } catch (x) { alert(x.message); } } },
-    el('b', {}, 'סנכרון צאט וואטסאפ'), el('label', { htmlFor: 'pw' }, 'סיסמת הגשר'), p, el('button', { className: 'send' }, 'כניסה'), el('small', {}, 'קותיס מערכות תקשורת')));
+  const p = el('input', { type: 'password', autocomplete: 'current-password', id: 'pw', 'aria-label': 'סיסמת הגשר', oninput: () => { no.hidden = true; } }), no = el('p', { className: 'no', role: 'alert', hidden: true });
+  document.body.replaceChildren(el('form', { className: 'login', onsubmit: async (e) => { e.preventDefault(); try { const r = await fetch('/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: p.value }) }); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'שגיאה'); location.reload(); } catch (x) { no.textContent = x instanceof TypeError ? 'אין חיבור לגשר' : x.message; no.hidden = false; p.select(); } } },
+    el('img', { className: 'logo', src: 'logo.webp', alt: 'KUTIS', width: 720, height: 331 }), el('b', {}, 'סנכרון צאט וואטסאפ'), el('label', { htmlFor: 'pw' }, 'סיסמת הגשר'), p, no, el('button', { className: 'send' }, 'כניסה'), el('small', {}, 'קותיס מערכות תקשורת')));
   document.body.style.display = 'grid'; p.focus();
   // a phone that opened the screen in its browser is offered the app, when the bridge has one
   if (/Android/i.test(navigator.userAgent) && !/ KutisApp\//.test(navigator.userAgent) && !matchMedia('(display-mode: standalone)').matches) fetch('/health').then((r) => r.json()).then((h) => { if (h.app) document.querySelector('form.login small').before(el('a', { href: '/app.apk', className: 'getapp' }, 'הורדת האפליקציה לאנדרואיד')); }).catch(() => {});
@@ -243,6 +252,7 @@ function login(setup) {
 $('#find').oninput = drawChats;
 $('#new').onclick = newChat;
 $('#rename').onclick = rename;
+$('#call').onclick = call;
 $('#prefs').onclick = prefs;
 $('#mailers').onclick = act(mailers);
 $('#install').onclick = act(async () => { if (!offer) return; const o = offer; offer = null; $('#install').hidden = true; o.prompt(); await o.userChoice; });

@@ -64,7 +64,7 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         host = getString(R.string.hostName); home = getString(R.string.launchUrl);
-        web = new WebView(this); door = door();
+        web = new WebView(this); web.setBackgroundColor(0); door = door(); // until the screen is drawn, the window's own page with the logo shows through
         FrameLayout all = new FrameLayout(this); all.addView(web, new FrameLayout.LayoutParams(-1, -1)); all.addView(door, new FrameLayout.LayoutParams(-1, -1)); setContentView(all);
         door.setVisibility(fingerOn() ? View.VISIBLE : View.GONE);
         WebSettings s = web.getSettings();
@@ -94,7 +94,7 @@ public class MainActivity extends Activity {
             @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
                 if (!r.isForMainFrame()) return;
                 v.loadDataWithBaseURL(null, "<html dir=rtl><meta name=viewport content='width=device-width'><body style='font-family:sans-serif;text-align:center;padding:48px 24px;background:#f4f6f8;color:#1b3a5c'>"
-                    + "<h2>אין חיבור לגשר</h2><p>בודקים שיש אינטרנט בטלפון. האפליקציה מנסה שוב לבד כל כמה שניות.</p><p><a href='" + home + "' style='display:inline-block;padding:12px 28px;background:#1b3a5c;color:#fff;border-radius:8px;text-decoration:none'>לנסות שוב</a></p>"
+                    + "<img alt='KUTIS' style='width:240px;max-width:80%' src='data:image/webp;base64," + logo() + "'><h2>אין חיבור לגשר</h2><p>בודקים שיש אינטרנט בטלפון. האפליקציה מנסה שוב לבד כל כמה שניות.</p><p><a href='" + home + "' style='display:inline-block;padding:12px 28px;background:#1b3a5c;color:#fff;border-radius:8px;text-decoration:none'>לנסות שוב</a></p>"
                     + "<p style='margin-top:48px;font-size:13px;color:#667'>קותיס מערכות תקשורת</p><script>setTimeout(function(){location.replace('" + home + "')},5000)</script></body></html>", "text/html", "utf-8", null);
             }
         });
@@ -136,6 +136,11 @@ public class MainActivity extends Activity {
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("filename\\*=(?:UTF-8|utf-8)''([^;\\s]+)").matcher(disposition == null ? "" : disposition);
         if (m.find()) try { String n = java.net.URLDecoder.decode(m.group(1).replace("+", "%2B"), "UTF-8").replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim(); if (!n.isEmpty()) return n; } catch (Exception e) { /* the helper's guess below */ }
         return URLUtil.guessFileName(url, disposition, mime);
+    }
+    /** The logo as text, for the one page that is drawn with no bridge to bring a picture from. */
+    private String logo() {
+        try (java.io.InputStream in = getResources().openRawResource(R.drawable.logo)) { java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream(); byte[] part = new byte[8192]; for (int n; (n = in.read(part)) > 0;) b.write(part, 0, n); return android.util.Base64.encodeToString(b.toByteArray(), android.util.Base64.NO_WRAP); }
+        catch (Exception e) { return ""; }
     }
     private boolean ours(Uri u) { return u != null && Uri.parse(home).getScheme().equals(u.getScheme()) && host.equalsIgnoreCase(u.getHost()); }
     private void say(String text) { Toast.makeText(this, text, Toast.LENGTH_LONG).show(); }
@@ -203,6 +208,7 @@ public class MainActivity extends Activity {
     private View door() {
         float d = getResources().getDisplayMetrics().density; int navy = 0xff1b3a5c;
         LinearLayout box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setGravity(Gravity.CENTER); box.setBackgroundColor(0xfff4f6f8); box.setClickable(true); box.setPadding((int) (24 * d), 0, (int) (24 * d), 0);
+        android.widget.ImageView mark = new android.widget.ImageView(this); mark.setImageResource(R.drawable.logo); mark.setAdjustViewBounds(true); mark.setPadding(0, 0, 0, (int) (18 * d));
         TextView name = new TextView(this); name.setText(R.string.appName); name.setTextSize(22); name.setTypeface(Typeface.DEFAULT_BOLD); name.setTextColor(navy); name.setGravity(Gravity.CENTER);
         TextView note = new TextView(this); note.setText("ההודעות נעולות"); note.setTextSize(16); note.setTextColor(0xff445566); note.setGravity(Gravity.CENTER); note.setPadding(0, (int) (12 * d), 0, (int) (28 * d));
         Button in = new Button(this); in.setText("כניסה באצבע"); in.setTextSize(17); in.setAllCaps(false); in.setTextColor(0xffffffff); in.getBackground().setTint(navy); in.setOnClickListener(v -> knock());
@@ -214,7 +220,7 @@ public class MainActivity extends Activity {
         go = new Button(this); go.setText("כניסה"); go.setTextSize(17); go.setAllCaps(false); go.setTextColor(0xffffffff); go.getBackground().setTint(navy); go.setVisibility(View.GONE); go.setOnClickListener(v -> byCode());
         other.setOnClickListener(v -> { other.setVisibility(View.GONE); code.setVisibility(View.VISIBLE); go.setVisibility(View.VISIBLE); code.requestFocus(); InputMethodManager k = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE); if (k != null) k.showSoftInput(code, 0); });
         LinearLayout.LayoutParams wide = new LinearLayout.LayoutParams((int) (220 * d), (int) (56 * d));
-        box.addView(name); box.addView(note); box.addView(in, wide); box.addView(other); box.addView(code, new LinearLayout.LayoutParams((int) (220 * d), -2)); box.addView(go, new LinearLayout.LayoutParams((int) (220 * d), (int) (56 * d))); box.addView(by);
+        box.addView(mark, new LinearLayout.LayoutParams((int) (240 * d), -2)); box.addView(name); box.addView(note); box.addView(in, wide); box.addView(other); box.addView(code, new LinearLayout.LayoutParams((int) (220 * d), -2)); box.addView(go, new LinearLayout.LayoutParams((int) (220 * d), (int) (56 * d))); box.addView(by);
         return box;
     }
     /** The bridge itself says whether the password is right, as it does at its own sign-in page; the sign-in it gives is kept for the screen. */

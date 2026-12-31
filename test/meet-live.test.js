@@ -74,7 +74,7 @@ test('a person on the list joins a call, sees the browser and drives it by writi
   const session = () => meet.sessions.get('abc-defg-hij'), near = (p, c) => !!p && p.every((v, i) => Math.abs(v - c[i]) < 40);
   try {
     await browser.start(['--headless=new', '--window-size=1280,900']);
-    meet.api['POST meet/settings']({ on: true, room: `https://meet.google.com/abc-defg-hij` });
+    meet.api['POST meet/settings']({ on: true, room: `https://meet.google.com/abc-defg-hij`, auto: false }); // here the links are given by hand
     assert.throws(() => meet.api['POST meet/user']({ name: '' }), /השם/); assert.throws(() => meet.api['POST meet/settings']({ room: 'https://example.org/call' }), /Meet/);
     meet.api['POST meet/user']({ name: 'דנה כהן', phone: '050-1234567' }); assert.throws(() => meet.api['POST meet/user']({ name: 'דנה  כהן' }), /כבר יש/);
     await meet.watch(); assert.equal(meet.sessions.size, 1);
@@ -183,7 +183,7 @@ test('each person gets a browser of their own: a call per person, one hand on a 
   const near = (p, c) => !!p && p.every((v, i) => Math.abs(v - c[i]) < 40), said = async (code) => (await fake(code, 'sent')).join('\n'), SHARED = 'abc-defg-hij';
   try {
     await browser.start(['--headless=new', '--window-size=1280,900']);
-    meet.api['POST meet/settings']({ on: true, room: `https://meet.google.com/${SHARED}`, code: true });
+    meet.api['POST meet/settings']({ on: true, room: `https://meet.google.com/${SHARED}`, code: true, auto: false });
     for (const name of ['דנה', 'יוסי', 'רחל', 'לאה']) meet.api['POST meet/user']({ name });
     const id = (name) => meet.users().find((u) => u.name === name), codes = meet.users().map((u) => u.code); assert.equal(new Set(codes).size, 4, 'everyone has a code of their own');
     // the bridge makes a call for a person by itself
