@@ -8,13 +8,20 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Environment;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.service.notification.StatusBarNotification;
+import android.view.Gravity;
+import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
@@ -27,6 +34,10 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 /** The messages screen of the bridge, in a window of the app itself: it needs no browser on the phone. */
@@ -38,16 +49,32 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> picked;
     private PermissionRequest asked;
     private String host, home;
+    /** The finger at the door: a page that covers the messages until the phone knows its owner. */
+    private static final long AWAY = 60_000;
+    private View door;
+    private boolean asking;
+    private long left;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         host = getString(R.string.hostName); home = getString(R.string.launchUrl);
-        web = new WebView(this); setContentView(web);
+        web = new WebView(this); door = door();
+        FrameLayout all = new FrameLayout(this); all.addView(web, new FrameLayout.LayoutParams(-1, -1)); all.addView(door, new FrameLayout.LayoutParams(-1, -1)); setContentView(all);
+        door.setVisibility(fingerOn() ? View.VISIBLE : View.GONE);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setMediaPlaybackRequiresUserGesture(false); s.setAllowFileAccess(false);
         s.setUserAgentString(s.getUserAgentString() + " KutisApp/" + BuildConfig.VERSION_NAME); // the screen sees that the app shows the notifications itself
         CookieManager.getInstance().setAcceptCookie(true);
-        web.addJavascriptInterface(new Object() { // the screen's battery switch: nothing else of the phone is open to the page
+        web.addJavascriptInterface(new Object() { // the screen's switches for the battery and for the finger: nothing else of the phone is open to the page
+            /** 0: this phone has no way, 1: no finger is saved in the phone yet, 2: off, 3: on. */
+            @JavascriptInterface public int finger() { int c = can(); return c == 0 ? (fingerOn() ? 3 : 2) : c == 11 ? 1 : 0; }
+            /** Switching it on asks for the finger once, so that nobody is locked out by a reader that does not work. */
+            @JavascriptInterface public void setFinger(boolean on) {
+                runOnUiThread(() -> {
+                    if (!on) { keepFinger(false); told(false, null); return; }
+                    ask(() -> { keepFinger(true); told(true, null); }, why -> told(false, why == null ? "הכניסה באצבע לא הופעלה" : why));
+                });
+            }
             @JavascriptInterface public boolean saver() { return getSharedPreferences("app", MODE_PRIVATE).getBoolean("saver", false); }
             @JavascriptInterface public void setSaver(boolean on) { getSharedPreferences("app", MODE_PRIVATE).edit().putBoolean("saver", on).apply(); AlertService.start(MainActivity.this); }
         }, "KutisApp");
@@ -128,6 +155,56 @@ public class MainActivity extends Activity {
         CookieManager.getInstance().flush();
     }
 
+    private boolean fingerOn() { return Build.VERSION.SDK_INT >= 28 && getSharedPreferences("app", MODE_PRIVATE).getBoolean("finger", false); }
+    private void keepFinger(boolean on) { getSharedPreferences("app", MODE_PRIVATE).edit().putBoolean("finger", on).apply(); }
+    private void told(boolean on, String why) { web.evaluateJavascript("window.kutisFinger&&window.kutisFinger(" + on + "," + (why == null ? "null" : org.json.JSONObject.quote(why)) + ")", null); }
+    /** What the phone answers when asked whether it can know its owner: 0 yes, 11 nothing is saved yet, anything else no. */
+    @SuppressWarnings("deprecation")
+    private int can() {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) return getSystemService(BiometricManager.class).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK);
+            if (Build.VERSION.SDK_INT == 29) return getSystemService(BiometricManager.class).canAuthenticate();
+            if (Build.VERSION.SDK_INT == 28) { android.hardware.fingerprint.FingerprintManager m = (android.hardware.fingerprint.FingerprintManager) getSystemService(FINGERPRINT_SERVICE); return m == null || !m.isHardwareDetected() ? 12 : m.hasEnrolledFingerprints() ? 0 : 11; }
+        } catch (RuntimeException e) { /* a phone without the service */ }
+        return 12;
+    }
+    private interface Why { void say(String why); }
+    /** The phone's own window for the finger. Where the phone allows it, its screen-lock code opens too, so a cut finger shuts nobody out. */
+    @SuppressWarnings("deprecation")
+    private void ask(Runnable yes, Why no) {
+        if (Build.VERSION.SDK_INT < 28) { no.say(null); return; }
+        if (asking) return;
+        asking = true;
+        try {
+            BiometricPrompt.Builder b = new BiometricPrompt.Builder(this).setTitle(getString(R.string.appName)).setSubtitle("כניסה באצבע");
+            if (Build.VERSION.SDK_INT >= 30) b.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+            else if (Build.VERSION.SDK_INT == 29) b.setDeviceCredentialAllowed(true);
+            else b.setNegativeButton("ביטול", getMainExecutor(), (d, w) -> { asking = false; no.say(null); });
+            b.build().authenticate(new CancellationSignal(), getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) { asking = false; yes.run(); }
+                @Override public void onAuthenticationError(int code, CharSequence text) {
+                    if (!asking) return;
+                    asking = false;
+                    // 11: no finger is saved any more, 12: no reader, 14: no screen lock. Whoever took those away knew the phone's code
+                    if (code == 11 || code == 12 || code == 14) { if (fingerOn()) { keepFinger(false); door.setVisibility(View.GONE); say("בטלפון אין יותר אצבע שמורה, ולכן הכניסה באצבע כבויה"); } no.say("בטלפון לא שמורה אצבע"); }
+                    else no.say(code == 10 || code == 5 || code == 13 ? null : String.valueOf(text)); // 5, 10, 13: the owner closed the window
+                }
+            });
+        } catch (RuntimeException e) { asking = false; no.say(null); }
+    }
+    /** The messages stay covered until the finger is right; a finger that was refused can try again with the button. */
+    private void knock() { ask(() -> { door.setVisibility(View.GONE); left = 0; }, why -> { if (why != null && door.getVisibility() == View.VISIBLE) say(why); }); }
+    private View door() {
+        float d = getResources().getDisplayMetrics().density; int navy = 0xff1b3a5c;
+        LinearLayout box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setGravity(Gravity.CENTER); box.setBackgroundColor(0xfff4f6f8); box.setClickable(true); box.setPadding((int) (24 * d), 0, (int) (24 * d), 0);
+        TextView name = new TextView(this); name.setText(R.string.appName); name.setTextSize(22); name.setTypeface(Typeface.DEFAULT_BOLD); name.setTextColor(navy); name.setGravity(Gravity.CENTER);
+        TextView note = new TextView(this); note.setText("ההודעות נעולות"); note.setTextSize(16); note.setTextColor(0xff445566); note.setGravity(Gravity.CENTER); note.setPadding(0, (int) (12 * d), 0, (int) (28 * d));
+        Button in = new Button(this); in.setText("כניסה באצבע"); in.setTextSize(17); in.setAllCaps(false); in.setTextColor(0xffffffff); in.getBackground().setTint(navy); in.setOnClickListener(v -> knock());
+        TextView by = new TextView(this); by.setText("קותיס מערכות תקשורת"); by.setTextSize(13); by.setTextColor(0xff667788); by.setGravity(Gravity.CENTER); by.setPadding(0, (int) (48 * d), 0, 0);
+        box.addView(name); box.addView(note); box.addView(in, new LinearLayout.LayoutParams((int) (220 * d), (int) (56 * d))); box.addView(by);
+        return box;
+    }
+
     /** A phone that saves battery cuts the app off from the network while its screen is dark: asked once to leave this app alone. */
     private void battery() {
         SharedPreferences p = getSharedPreferences("app", MODE_PRIVATE); if (p.getBoolean("battery", false)) return;
@@ -138,8 +215,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); setIntent(i); open(i); }
     @Override protected void onSaveInstanceState(Bundle out) { super.onSaveInstanceState(out); web.saveState(out); }
+    @Override protected void onStart() { super.onStart(); if (fingerOn() && !asking && left != 0 && SystemClock.elapsedRealtime() - left > AWAY) door.setVisibility(View.VISIBLE); }
+    @Override protected void onStop() { if (door.getVisibility() != View.VISIBLE && !asking) left = SystemClock.elapsedRealtime(); super.onStop(); }
     @Override protected void onResume() {
-        super.onResume(); shown = true; web.onResume();
+        super.onResume(); shown = true; web.onResume(); if (door.getVisibility() == View.VISIBLE) knock();
         NotificationManager n = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         try { for (StatusBarNotification s : n.getActiveNotifications()) if (s.getId() != AlertService.ID) n.cancel(s.getId()); } catch (RuntimeException e) { /* nothing to clear */ }
     }
@@ -148,6 +227,7 @@ public class MainActivity extends Activity {
     /** Back leaves an open chat for the list, and leaves the list for the phone. The screen is told directly: the browser inside skips pages that were opened without a touch. */
     /** Back closes a small window of the screen first, then the open chat, then the app. */
     @Override public void onBackPressed() {
+        if (door.getVisibility() == View.VISIBLE) { moveTaskToBack(true); return; }
         String u = web.getUrl();
         if (u != null && u.startsWith(home)) web.evaluateJavascript("!!(window.kutisBack&&window.kutisBack())", r -> { if (!"true".equals(r)) back(); }); else back();
     }

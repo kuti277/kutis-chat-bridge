@@ -21,7 +21,7 @@ const short = (ms) => (ms ? (new Date(ms).toDateString() === new Date().toDateSt
 const sizeOf = (n) => (n > 1048576 ? `${(n / 1048576).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1024))}KB`);
 const EMOJI = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
-let chats = [], me = '', now = '', list = [], reply = null, editing = null, heard = '', picked = [], openFor = 0, loaded = false, signedOut = false, pushKey = '', belled = false, pinned = true; // pinned: the reader is at the newest message, so the screen stays there as pictures load
+let chats = [], me = '', now = '', list = [], reply = null, editing = null, heard = '', picked = [], openFor = 0, loaded = false, signedOut = false, pushKey = '', belled = false, pinned = true, box = '', relay = false; // pinned: the reader is at the newest message, so the screen stays there as pictures load
 
 /** Words with links that can be pressed and *bold* shown as bold. */
 function rich(text) {
@@ -98,7 +98,7 @@ async function load(first) {
   if ((first || fresh) && !document.hidden && chats.find((c) => c.wa === wa)?.unread) api('app/seen', { wa }).catch(() => {});
 }
 async function refresh() {
-  const r = await api('app/chats'); chats = r.chats; me = r.me; pushKey = r.push; loaded = true;
+  const r = await api('app/chats'); chats = r.chats; me = r.me; pushKey = r.push; box = r.mail || ''; relay = !!r.relay; loaded = true;
   const s = $('#state'); s.hidden = r.ready; s.textContent = r.ready ? '' : 'הגשר לא מחובר כרגע לוואטסאפ או לגוגל. מה שתכתוב יישלח כשיתחבר.';
   drawChats(); if (!belled) { belled = true; bell().catch(() => {}); }
 }
@@ -111,8 +111,11 @@ function go(wa, push = true) {
 /** A new chat by what is typed: a phone number or a mail address. The bridge checks it, opens what fits, and says what it opened. */
 function newChat() {
   const to = el('input', { id: 'nTo', dir: 'ltr', required: true, autocomplete: 'off', autocapitalize: 'none', inputMode: 'email', placeholder: '050-1234567 / name@example.com' });
-  const said = (r) => (r.old ? 'השיחה הזאת כבר קיימת' : r.kind === 'phone' ? "למספר יש וואטסאפ. נפתח צ'אט חדש" : r.kind === 'mail' ? 'נפתחה קבוצה בוואטסאפ, ונשלח מייל ראשון לכתובת' : 'נפתחה שיחת מייל. כדי שתיפתח גם קבוצה בוואטסאפ, שומרים בהגדרות של הגשר את "המספר הרגיל שלי"');
-  const close = sheet("צ'אט חדש", form('פתיחה', 'בודק ופותח…', async () => { const r = await api('app/new', { to: to.value }); await opened(r, close); toast(said(r)); }, el('label', { htmlFor: 'nTo' }, 'מספר טלפון או כתובת מייל'), to),
+  const said = (r) => (r.old ? 'השיחה הזאת כבר קיימת' : r.kind === 'phone' ? "למספר יש וואטסאפ. נפתח צ'אט חדש" : r.kind === 'mail' ? 'נפתחה קבוצה בוואטסאפ, ונשלח מייל ראשון לכתובת' : 'נפתחה שיחת מייל. כדי שתיפתח גם קבוצה בוואטסאפ, כותבים בהגדרות את המספר הרגיל שלך');
+  const close = sheet("צ'אט חדש", form('פתיחה', 'בודק ופותח…', async () => {
+    const v = to.value.trim(); if (v.includes('@') && !box) { close(); mailBox(async () => { const r = await api('app/new', { to: v }); await opened(r, () => {}); toast(said(r)); }); return; }
+    const r = await api('app/new', { to: v }); await opened(r, close); toast(said(r));
+  }, el('label', { htmlFor: 'nTo' }, 'מספר טלפון או כתובת מייל'), to),
     el('button', { type: 'button', className: 'link', onclick: act(async () => { close(); await newGroup(); }) }, 'חיבור קבוצת וואטסאפ קיימת')); to.focus();
 }
 async function opened(r, close) { close(); await refresh(); go(r.wa); }
@@ -122,11 +125,35 @@ function rename() {
   const name = el('input', { id: 'rName', maxLength: 80, required: true, autocomplete: 'off', value: c.name, dir: 'auto' });
   const close = sheet('שם השיחה', form('שמירה', 'שומר…', async () => { await api('app/rename', { wa: c.wa, name: name.value }); close(); await refresh(); draw(false); toast(c.mail ? 'השם נשמר' : c.group ? "השם עודכן, גם בוואטסאפ וגם בצ'אט" : "השם עודכן, גם בצ'אט"); }, el('label', { htmlFor: 'rName' }, 'שם'), name)); name.focus();
 }
-/** Only inside the phone app: stay on the bridge's line all the time, or ask every few minutes and spare the battery. */
-function saver() {
-  const box = el('input', { type: 'checkbox', id: 'sv', checked: !!window.KutisApp.saver(), onchange: () => { window.KutisApp.setSaver(box.checked); toast(box.checked ? 'חיסכון בסוללה פועל' : 'חיסכון בסוללה כבוי'); } });
-  sheet('חיסכון בסוללה', el('label', { className: 'check' }, box, 'לבדוק הודעות חדשות רק פעם ב-5 דקות'),
-    el('p', {}, 'בלי החיסכון האפליקציה מחוברת לגשר כל הזמן, וההתראה מגיעה מיד. עם החיסכון היא בודקת רק פעם בכמה דקות, כך שהתראה יכולה להתעכב כמה דקות. כשהאפליקציה פתוחה על המסך ההודעות מגיעות מיד בכל מקרה.'));
+/** What is set once: the bridge's mailbox, and inside the phone app the finger at the door and the battery saver. */
+function prefs() {
+  const app = window.KutisApp, finger = app?.finger ? app.finger() : 0, kids = [];
+  kids.push(box ? el('p', {}, 'תיבת המייל של הגשר: ', el('bdi', { dir: 'ltr' }, box)) : el('p', {}, 'תיבת המייל של הגשר עוד לא מוגדרת, ולכן המייל עוד לא עובד.'), box && !relay && el('p', {}, 'המספר הרגיל שלך עוד לא שמור, ולכן למייל חדש לא נפתחת קבוצה בוואטסאפ.'), el('button', { type: 'button', className: 'link', onclick: () => { close(); mailBox(); } }, box ? 'שינוי הגדרות המייל' : 'הגדרת המייל'));
+  if (finger) { // 1: the phone has no finger saved yet, 2: off, 3: on
+    const b = el('input', { type: 'checkbox', id: 'fg', checked: finger === 3, disabled: finger === 1, onchange: () => { b.disabled = true; app.setFinger(b.checked); } });
+    window.kutisFinger = (on, why) => { b.disabled = false; b.checked = !!on; toast(why || (on ? 'מעכשיו האפליקציה נפתחת באצבע' : 'הכניסה באצבע כבויה'), !!why); };
+    kids.push(el('label', { className: 'check' }, b, 'כניסה באצבע'), el('p', {}, finger === 1 ? 'בטלפון עוד לא שמורה אצבע. שומרים אצבע בהגדרות של הטלפון, חוזרים לכאן ומסמנים.' : 'בכל פתיחה האפליקציה מבקשת אצבע, או את קוד הנעילה של הטלפון. את סיסמת הגשר כותבים רק בפעם הראשונה.'));
+  }
+  if (app?.saver) {
+    const b = el('input', { type: 'checkbox', id: 'sv', checked: !!app.saver(), onchange: () => { app.setSaver(b.checked); toast(b.checked ? 'חיסכון בסוללה פועל' : 'חיסכון בסוללה כבוי'); } });
+    kids.push(el('label', { className: 'check' }, b, 'חיסכון בסוללה'), el('p', {}, 'עם החיסכון האפליקציה בודקת הודעות חדשות רק פעם ב-5 דקות, כך שהתראה יכולה להתעכב כמה דקות. בלי החיסכון היא מחוברת כל הזמן וההתראה מגיעה מיד.'));
+  }
+  const close = sheet('הגדרות', ...kids);
+}
+/** The bridge's own mailbox: without it no letter goes out or comes in. Google gives a password for this use alone, and the bridge tries it before it keeps it. */
+function mailBox(then) {
+  const user = el('input', { type: 'email', id: 'bUser', dir: 'ltr', required: true, autocomplete: 'off', autocapitalize: 'none', placeholder: 'name@gmail.com', value: box });
+  const pass = el('input', { id: 'bPass', dir: 'ltr', required: !box, autocomplete: 'off', autocapitalize: 'none', spellcheck: false, placeholder: box ? 'ריק: בלי שינוי' : 'abcd efgh ijkl mnop' });
+  const phone = el('input', { id: 'bPhone', dir: 'ltr', inputMode: 'tel', autocomplete: 'off', placeholder: '050-1234567' });
+  const close = sheet('המייל של הגשר',
+    el('p', {}, 'כדי לשלוח ולקבל מיילים הגשר צריך תיבת Gmail. כותבים כאן את הכתובת שלה, ואת "סיסמת האפליקציה" שגוגל נותן לה: 16 אותיות. זו לא הסיסמה הרגילה של Gmail.'),
+    el('a', { href: 'https://myaccount.google.com/apppasswords', target: '_blank', rel: 'noopener', className: 'link' }, 'קבלת סיסמת אפליקציה מגוגל'),
+    form('שמירה', 'בודק מול שרת המייל…', async () => {
+      try { const r = await api('app/box', { user: user.value, pass: pass.value, phone: phone.value }); box = r.mail; relay = r.relay; } catch (e) { refresh().catch(() => {}); throw e; }
+      close(); toast('נשמר. מעכשיו אפשר להתכתב במייל'); if (then) await then();
+    }, el('label', { htmlFor: 'bUser' }, 'כתובת ה-Gmail של הגשר'), user, el('label', { htmlFor: 'bPass' }, 'סיסמת אפליקציה'), pass,
+    !relay && el('label', { htmlFor: 'bPhone' }, 'המספר הרגיל שלך בוואטסאפ'), !relay && phone, !relay && el('p', {}, 'זה המספר שבטלפון שלך, לא המספר של הגשר. איתו נפתחת לכל מייל חדש גם קבוצה בוואטסאפ, ואתה מצורף אליה. בלי המספר ההתכתבות במייל היא רק במסך הזה.')));
+  (box ? pass : user).focus();
 }
 /** A group the WhatsApp of the bridge is already in and is not connected yet, or a new one by its name. */
 async function newGroup() {
@@ -139,7 +166,7 @@ async function newGroup() {
 /** Who gets this chat by mail: a person with no WhatsApp and no Chat reads it there and writes to it by answering. */
 async function mailers() {
   const wa = now, r = await api(`app/followers?wa=${encodeURIComponent(wa)}`);
-  if (!r.box) { sheet('צירוף מייל לשיחה', el('p', {}, 'קודם צריך להגדיר את תיבת המייל של הגשר. מגדירים אותה פעם אחת במסך הניהול של הגשר, בהגדרות.')); return; }
+  if (!r.box) { mailBox(() => mailers()); return; } // the mailbox first, and then straight back here
   const name = el('input', { id: 'fName', maxLength: 60, required: true, autocomplete: 'off' }), mail = el('input', { type: 'email', id: 'fMail', dir: 'ltr', required: true, autocomplete: 'off', placeholder: 'name@example.com' }), hist = el('input', { type: 'checkbox', id: 'fHist' });
   const close = sheet('מי מקבל את השיחה במייל',
     r.list.length ? el('div', { className: 'pick' }, r.list.map((f) => el('div', {}, el('span', { dir: 'auto' }, `${f.name} · ${f.email}`), el('button', { type: 'button', 'aria-label': `הסרת ${f.name}`, onclick: act(async () => { await api('app/unfollow', { wa, email: f.email }); close(); toast('הוסר'); await mailers(); }) }, 'הסרה')))) : el('p', {}, 'עוד אף אחד. מי שמצורף מקבל כל הודעה של השיחה למייל, וכדי לכתוב לשיחה הוא משיב למייל.'),
@@ -215,7 +242,7 @@ function login(setup) {
 $('#find').oninput = drawChats;
 $('#new').onclick = newChat;
 $('#rename').onclick = rename;
-if (window.KutisApp?.saver) { $('#saver').hidden = false; $('#saver').onclick = saver; }
+$('#prefs').onclick = prefs;
 $('#mailers').onclick = act(mailers);
 $('#install').onclick = act(async () => { if (!offer) return; const o = offer; offer = null; $('#install').hidden = true; o.prompt(); await o.userChoice; });
 $('#feed').onscroll = () => { const f = $('#feed'); pinned = f.scrollHeight - f.scrollTop - f.clientHeight < 80; };

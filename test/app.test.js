@@ -208,10 +208,14 @@ test('a new chat by what is typed: a number is looked up in WhatsApp, an address
     assert.deepEqual((await chats()).map((c) => [c.name, c.group]), [['+972501234567', false]], 'the chat is called by its number'); assert.deepEqual(g.spaces.map((x) => x.displayName), ['+972501234567'], 'and has its space in Chat');
     assert.equal((await j('app/new', { to: '0501234567' })).old, true); assert.equal(g.spaces.length, 1);
 
-    assert.match((await j('app/new', { to: 'dana@example.test' })).error, /תיבת המייל/, 'without a mailbox of the bridge there is no mail'); assert.equal((await j('mail', m.settings)).status, 200);
+    assert.match((await j('app/new', { to: 'dana@example.test' })).error, /תיבת המייל/, 'without a mailbox of the bridge there is no mail'); 
+    const none = await (await fetch(`${url}/api/app/chats`)).json(); assert.deepEqual([none.mail, none.relay], ['', false]);
+    assert.match((await j('app/box', { ...m.settings, pass: 'wrong' })).error, /סיסמת אפליקציה/); assert.match((await j('app/box', { ...m.settings, phone: '050-9999999' })).error, /אין וואטסאפ/);
+    assert.equal((await (await fetch(`${url}/api/app/chats`)).json()).mail, '', 'a mailbox that was refused, or that came with a wrong number, is not kept');
+    assert.deepEqual(await j('app/box', m.settings), { status: 200, mail: m.user, relay: false }, 'the screen itself sets the mailbox of the bridge');
     assert.match((await j('app/new', { to: 'dana@nothing.test' })).error, /אין תיבת מייל/); assert.match((await j('app/new', { to: 'dana@@x' })).error, /לא תקינה/); assert.match((await j('app/new', { to: m.user })).error, /של הגשר עצמו/);
     const only = await j('app/new', { to: 'ron@offline.test' }); assert.deepEqual([only.status, only.kind, only.wa], [200, 'letters', 'mail:ron@offline.test'], 'a name service that does not answer turns no address away; without the second number there is only mail');
-    assert.equal((await j('settings', { relayPhone: '050-7777777' })).status, 200);
+    const tried = m.logins; assert.deepEqual(await j('app/box', { user: m.user, pass: '', phone: '050-7777777' }), { status: 200, mail: m.user, relay: true }, 'and the everyday number'); assert.equal(m.logins, tried, 'a mailbox that did not change is not tried again');
     const made = await j('app/new', { to: 'Dana@Example.test' }); assert.deepEqual([made.status, made.kind, made.old], [200, 'mail', undefined]); assert.deepEqual(w.opened, [{ name: 'dana@example.test', phone: '972507777777' }]);
     assert.deepEqual(asked, ['nothing.test', 'offline.test', 'example.test']); assert.deepEqual(m.sent.map((x) => x.to), ['dana@example.test'], 'the first letter went out');
     assert.deepEqual(await (await fetch(`${url}/api/app/followers?wa=${encodeURIComponent(made.wa)}`)).json(), { box: true, list: [{ email: 'dana@example.test', name: 'dana' }] });
@@ -227,6 +231,19 @@ test('a new chat by what is typed: a number is looked up in WhatsApp, an address
     assert.equal((await j('app/rename', { wa: 'mail:ron@offline.test', name: 'רון' })).status, 200); assert.ok((await chats()).some((c) => c.mail === 'ron@offline.test' && c.name === 'רון'));
     assert.deepEqual(s.db.all("SELECT what, detail FROM log WHERE level='error'"), []);
   } finally { await s.close(); await m.close?.(); rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('a sign-in that is in use does not run out, and one that is left alone does', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'kcb-stay-')), s = await startServer({ port: 0, data: dir, host: '0.0.0.0', password: 'long-enough-pw', waFactory: () => fakeWa(), googleFetch: fakeGoogle().fetch, mailEvery: 3_600_000 }), url = `http://127.0.0.1:${s.port}`, DAY = 86_400_000, t0 = Date.now();
+  try {
+    const first = await fetch(`${url}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: 'long-enough-pw' }) }), cookie = first.headers.get('set-cookie').split(';')[0], ask = async () => { const r = await fetch(`${url}/api/app/chats`, { headers: { cookie } }); await r.arrayBuffer(); return r; };
+    let r = await ask(); assert.equal(r.status, 200); assert.equal(r.headers.get('set-cookie'), null, 'a fresh sign-in is left as it is');
+    t.mock.timers.enable({ apis: ['Date'], now: t0 + 2 * DAY });
+    r = await ask(); assert.equal(r.status, 200); assert.ok(r.headers.get('set-cookie').startsWith(`${cookie}; `), 'the same sign-in, not a new one'); assert.match(r.headers.get('set-cookie'), /Max-Age=5184000/);
+    assert.equal((await ask()).headers.get('set-cookie'), null, 'once a day is enough');
+    t.mock.timers.setTime(t0 + 61 * DAY); assert.equal((await ask()).status, 200, 'past its first sixty days it still opens');
+    t.mock.timers.setTime(t0 + 130 * DAY); assert.equal((await ask()).status, 401, 'sixty days that nobody used it, and it is over');
+  } finally { t.mock.timers.reset(); await s.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test('the messages screen starts with what the space already holds: both sides, at their real times, earlier ones never counted as unread', async () => {

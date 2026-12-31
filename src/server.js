@@ -29,7 +29,7 @@ const VERSION = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).ver
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 /** What answers at the open door: the messages screen and nothing of the settings. */
 const DOOR = new Set(['/health', '/m', '/m.js', '/m.css', '/sw.js', '/manifest.json', '/icon.svg', '/icon-192.png', '/icon-512.png']);
-const NO_BOX = 'תיבת המייל של הגשר לא מוגדרת. מגדירים אותה במסך הניהול של הגשר';
+const NO_BOX = 'תיבת המייל של הגשר לא מוגדרת. מגדירים אותה בהגדרות';
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/manifest+json', '.png': 'image/png' };
 const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivate: true, history: true, relay: false, relayGroups: false, chatGroups: true, relayPhone: '', myName: '', members: [] };
 const MAX_EXPORT = 2 * 1024 ** 3, MAX_LINES = 10_000;
@@ -200,7 +200,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     'POST google/start': () => bad(() => ({ url: official.authUrl(`http://127.0.0.1:${port}`) })),
     'POST google/finish': (b) => bad(async () => { let u; try { u = new URL(String(b.url || '').trim()); } catch { throw new Error('צריך להדביק את הכתובת המלאה משורת הכתובת'); } return { email: await official.finish(u.searchParams) }; }),
     'POST google/disconnect': async () => { await gc.disconnect(); return gc.status(); },
-    'GET app/chats': () => ({ chats: app.chats(), me: settings.myName || wa.myName() || '', push: app.pushKey(), ready: wa.ready() && gc.ready(), mail: mail.status()?.user || '', version: VERSION }),
+    'GET app/chats': () => ({ chats: app.chats(), me: settings.myName || wa.myName() || '', push: app.pushKey(), ready: wa.ready() && gc.ready(), mail: mail.status()?.user || '', relay: !!settings.relayPhone, version: VERSION }),
     'POST phoneapp/remove': () => { rmSync(apk, { force: true }); rmSync(apkLinks, { force: true }); return {}; },
     'POST app/mail': (b) => bad(() => {
       const to = String(b.to || '').trim().toLowerCase(); if (!validAddress(to)) throw new Error('כתובת המייל לא תקינה'); if (!mail.configured()) throw new Error(NO_BOX); if (to === mail.status().user) throw new Error('זו הכתובת של הגשר עצמו');
@@ -219,6 +219,14 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     'POST app/react': (b) => bad(async () => { if (String(b.wa).startsWith('mail:')) throw new Error("במייל אין תגובות באימוג'י"); if (!wa.ready()) throw new Error('הוואטסאפ של הגשר לא מחובר כרגע'); await bridge.react(String(b.wa), String(b.key), String(b.text || '').slice(0, 16)); return {}; }),
     'POST app/edit': (b) => bad(async () => { const m = own(b); if (m.mime) throw new Error('אפשר לערוך רק הודעת טקסט'); if (Date.now() - m.at > 15 * 60_000) throw new Error('וואטסאפ מאפשר לערוך רק ברבע השעה הראשונה'); await bridge.change(m.wa, m.wa_id, String(b.text || '').slice(0, 20_000)); return {}; }),
     'POST app/delete': (b) => bad(async () => { const m = own(b); if (Date.now() - m.at > 48 * 3_600_000) throw new Error('וואטסאפ מאפשר למחוק אצל כולם רק ביומיים הראשונים'); await bridge.change(m.wa, m.wa_id, null); return {}; }),
+    // what mail needs before it works, from the messages screen: the owner's everyday number, and the bridge's own mailbox. Each is checked before it is kept
+    'POST app/box': (b) => bad(async () => {
+      if (b.phone) await api['POST settings']({ relayPhone: b.phone });
+      // the same address with no new password changes nothing in the mailbox, so it is not tried again; a new password for it keeps the servers it has
+      const old = mail.status(), same = !!old && String(b.user || '').trim().toLowerCase() === old.user;
+      if (b.pass || (b.user && !same)) await api['POST mail']({ ...(same ? { smtpHost: old.smtpHost, smtpPort: old.smtpPort, imapHost: old.imapHost, imapPort: old.imapPort } : {}), name: old?.name || '', ...b });
+      return { mail: mail.status()?.user || '', relay: !!settings.relayPhone };
+    }),
     // a new chat by what was typed. A number: its WhatsApp is looked up, and the chat opens under the number. An address: a WhatsApp group under the address, and the address gets the group by mail
     'POST app/new': (b) => bad(async () => {
       const to = String(b.to || '').trim(); if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל');
@@ -306,7 +314,8 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       let q = ''; try { await official.finish(u.searchParams); } catch (e) { q = `?error=${encodeURIComponent(e.message)}`; }
       res.writeHead(303, { location: `/${q}` }); return res.end();
     }
-    const enter = () => { const token = randomBytes(24).toString('base64url'); for (const [k, exp] of tokens) if (exp < Date.now()) tokens.delete(k); tokens.set(digest(token), Date.now() + SESSION); db.set('sessions', Object.fromEntries(tokens)); return send(200, {}, { 'set-cookie': `kbridge=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION / 1000}${local ? '' : '; Secure'}` }); };
+    const line = (token) => `kbridge=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION / 1000}${local ? '' : '; Secure'}`;
+    const enter = () => { const token = randomBytes(24).toString('base64url'); for (const [k, exp] of tokens) if (exp < Date.now()) tokens.delete(k); tokens.set(digest(token), Date.now() + SESSION); db.set('sessions', Object.fromEntries(tokens)); return send(200, {}, { 'set-cookie': line(token) }); };
     if (path === '/api/setup' && req.method === 'POST') {
       const p = String((await body(req)).password || ''); if (!unset()) throw new Fail(409, 'כבר נקבעה סיסמה'); if (p.length < 10) throw new Fail(400, 'צריך לפחות 10 תווים');
       const salt = randomBytes(16).toString('hex'); db.set('admin', { salt, hash: hash(p, salt) }); return enter();
@@ -324,6 +333,8 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     }
     if (path.startsWith('/api/')) {
       if (!signedIn(req)) return send(401, { error: 'צריך להיכנס', setup: unset() });
+      // a sign-in that is in use does not run out: once a day it gets its whole time again, so a phone that opens the screen is not asked for the password a second time
+      const mine = cookie(req), key = digest(mine); if (mine && tokens.get(key) - Date.now() < SESSION - 86_400_000) { tokens.set(key, Date.now() + SESSION); db.set('sessions', Object.fromEntries(tokens)); res.setHeader('set-cookie', line(mine)); }
       if (isUpload(req)) return send(200, path === '/api/app/upload' ? await attach(req, u.searchParams) : path === '/api/phoneapp' ? await takeApp(req) : await upload(req, u.searchParams.get('wa') || ''));
       if (req.method === 'GET' && path === '/api/app/file') return hand(req, res, u.searchParams.get('id'));
       if (req.method === 'GET' && path === '/api/app/events') return follow(req, res);
