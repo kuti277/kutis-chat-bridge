@@ -20,8 +20,11 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.service.notification.StatusBarNotification;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
@@ -35,6 +38,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -52,6 +56,8 @@ public class MainActivity extends Activity {
     /** The finger at the door: a page that covers the messages until the phone knows its owner. */
     private static final long AWAY = 60_000;
     private View door;
+    private EditText code;
+    private Button go;
     private boolean asking;
     private long left;
 
@@ -201,8 +207,44 @@ public class MainActivity extends Activity {
         TextView note = new TextView(this); note.setText("ההודעות נעולות"); note.setTextSize(16); note.setTextColor(0xff445566); note.setGravity(Gravity.CENTER); note.setPadding(0, (int) (12 * d), 0, (int) (28 * d));
         Button in = new Button(this); in.setText("כניסה באצבע"); in.setTextSize(17); in.setAllCaps(false); in.setTextColor(0xffffffff); in.getBackground().setTint(navy); in.setOnClickListener(v -> knock());
         TextView by = new TextView(this); by.setText("קותיס מערכות תקשורת"); by.setTextSize(13); by.setTextColor(0xff667788); by.setGravity(Gravity.CENTER); by.setPadding(0, (int) (48 * d), 0, 0);
-        box.addView(name); box.addView(note); box.addView(in, new LinearLayout.LayoutParams((int) (220 * d), (int) (56 * d))); box.addView(by);
+        // the other key to the door: the password of the bridge itself, for whoever has no finger at hand and does not want the phone's code
+        TextView other = new TextView(this); other.setText("כניסה בסיסמת הגשר"); other.setTextSize(16); other.setTextColor(navy); other.setPaintFlags(other.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG); other.setGravity(Gravity.CENTER); other.setPadding(0, (int) (20 * d), 0, (int) (12 * d));
+        code = new EditText(this); code.setHint("סיסמת הגשר"); code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD); code.setTextSize(17); code.setImeOptions(EditorInfo.IME_ACTION_GO); code.setGravity(Gravity.CENTER); code.setVisibility(View.GONE);
+        code.setOnEditorActionListener((v, a, e) -> { byCode(); return true; });
+        go = new Button(this); go.setText("כניסה"); go.setTextSize(17); go.setAllCaps(false); go.setTextColor(0xffffffff); go.getBackground().setTint(navy); go.setVisibility(View.GONE); go.setOnClickListener(v -> byCode());
+        other.setOnClickListener(v -> { other.setVisibility(View.GONE); code.setVisibility(View.VISIBLE); go.setVisibility(View.VISIBLE); code.requestFocus(); InputMethodManager k = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE); if (k != null) k.showSoftInput(code, 0); });
+        LinearLayout.LayoutParams wide = new LinearLayout.LayoutParams((int) (220 * d), (int) (56 * d));
+        box.addView(name); box.addView(note); box.addView(in, wide); box.addView(other); box.addView(code, new LinearLayout.LayoutParams((int) (220 * d), -2)); box.addView(go, new LinearLayout.LayoutParams((int) (220 * d), (int) (56 * d))); box.addView(by);
         return box;
+    }
+    /** The bridge itself says whether the password is right, as it does at its own sign-in page; the sign-in it gives is kept for the screen. */
+    private void byCode() {
+        final String p = code.getText().toString(); if (p.isEmpty() || !go.isEnabled()) return;
+        go.setEnabled(false); go.setText("בודק…");
+        new Thread(() -> {
+            String no = null, cookie = null;
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(home.substring(0, home.length() - 2) + "/api/login").openConnection();
+                try {
+                    c.setConnectTimeout(15_000); c.setReadTimeout(15_000); c.setRequestMethod("POST"); c.setDoOutput(true); c.setRequestProperty("Content-Type", "application/json");
+                    try (java.io.OutputStream o = c.getOutputStream()) { o.write(new org.json.JSONObject().put("password", p).toString().getBytes("UTF-8")); }
+                    int status = c.getResponseCode();
+                    if (status == 200) cookie = c.getHeaderField("Set-Cookie");
+                    else {
+                        no = status == 401 ? "סיסמה שגויה" : "הגשר לא נתן להיכנס (" + status + ")";
+                        try (java.io.InputStream in = c.getErrorStream()) { if (in != null) { java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream(); byte[] buf = new byte[2048]; for (int n; (n = in.read(buf)) > 0 && b.size() < 8192;) b.write(buf, 0, n); String said = new org.json.JSONObject(b.toString("UTF-8")).optString("error"); if (!said.isEmpty()) no = said; } } catch (Exception e) { /* the short words above */ }
+                    }
+                } finally { c.disconnect(); }
+            } catch (Exception e) { no = "אין חיבור לגשר. בודקים שיש אינטרנט ומנסים שוב"; }
+            final String why = no, mine = cookie;
+            runOnUiThread(() -> {
+                go.setEnabled(true); go.setText("כניסה"); if (why != null) { say(why); return; }
+                code.setText(""); InputMethodManager k = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE); if (k != null) k.hideSoftInputFromWindow(code.getWindowToken(), 0);
+                if (mine != null) { CookieManager.getInstance().setCookie(home, mine); keepCookie(); }
+                door.setVisibility(View.GONE); left = 0;
+                web.evaluateJavascript("if(document.getElementById('pw'))location.reload()", null); // a screen that was waiting for the password has it now
+            });
+        }).start();
     }
 
     /** A phone that saves battery cuts the app off from the network while its screen is dark: asked once to leave this app alone. */

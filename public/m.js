@@ -132,7 +132,7 @@ function prefs() {
   if (finger) { // 1: the phone has no finger saved yet, 2: off, 3: on
     const b = el('input', { type: 'checkbox', id: 'fg', checked: finger === 3, disabled: finger === 1, onchange: () => { b.disabled = true; app.setFinger(b.checked); } });
     window.kutisFinger = (on, why) => { b.disabled = false; b.checked = !!on; toast(why || (on ? 'מעכשיו האפליקציה נפתחת באצבע' : 'הכניסה באצבע כבויה'), !!why); };
-    kids.push(el('label', { className: 'check' }, b, 'כניסה באצבע'), el('p', {}, finger === 1 ? 'בטלפון עוד לא שמורה אצבע. שומרים אצבע בהגדרות של הטלפון, חוזרים לכאן ומסמנים.' : 'בכל פתיחה האפליקציה מבקשת אצבע, או את קוד הנעילה של הטלפון. את סיסמת הגשר כותבים רק בפעם הראשונה.'));
+    kids.push(el('label', { className: 'check' }, b, 'כניסה באצבע'), el('p', {}, finger === 1 ? 'בטלפון עוד לא שמורה אצבע. שומרים אצבע בהגדרות של הטלפון, חוזרים לכאן ומסמנים.' : 'בכל פתיחה האפליקציה מבקשת אצבע. מי שאין לו אצבע בהישג יד נכנס בקוד הנעילה של הטלפון, או בסיסמת הגשר.'));
   }
   if (app?.saver) {
     const b = el('input', { type: 'checkbox', id: 'sv', checked: !!app.saver(), onchange: () => { app.setSaver(b.checked); toast(b.checked ? 'חיסכון בסוללה פועל' : 'חיסכון בסוללה כבוי'); } });
