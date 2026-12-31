@@ -24,7 +24,7 @@ button,input,textarea{font:inherit;color:inherit}button{cursor:pointer}button:di
 .msg.mine{background:var(--mine);align-self:flex-end}.msg.wait{opacity:.6}
 .who{color:var(--navy);font-weight:600;font-size:14px}.body{white-space:pre-wrap}.body a{color:#0b57d0}
 .q{border-inline-start:3px solid var(--orange);background:#0000000d;border-radius:6px;padding:3px 8px;margin:2px 0 4px;font-size:14px;color:var(--mute)}
-.msg img,.msg video{display:block;max-width:100%;max-height:320px;border-radius:8px;margin:2px 0}.msg audio{display:block;width:min(260px,100%);margin:2px 0}.filelink{display:inline-block;margin:2px 0;color:#0b57d0}
+.msg img,.msg video{display:block;max-width:100%;max-height:320px;border-radius:8px;margin:2px 0}.msg audio{display:block;width:260px;max-width:100%;margin:2px 0}.filelink{display:inline-block;margin:2px 0;color:#0b57d0}
 .meta{display:flex;gap:8px;align-items:center;justify-content:flex-end;color:var(--mute);font-size:11px;margin-top:2px}
 .re{background:#fff;border:1px solid var(--line);border-radius:10px;padding:0 6px;font-size:13px}
 .acts{display:flex;gap:2px;flex-wrap:wrap;align-self:flex-start;background:#fff;border:1px solid var(--line);border-radius:22px;padding:2px 6px}.acts.mine{align-self:flex-end}.acts button{background:none;border:0;min-width:40px;min-height:40px;font-size:19px;border-radius:20px}.acts .txt{font-size:14px;padding:0 10px;color:var(--navy);font-weight:600}

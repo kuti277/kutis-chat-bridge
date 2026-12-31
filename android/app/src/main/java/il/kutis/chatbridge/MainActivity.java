@@ -1,0 +1,168 @@
+package il.kutis.chatbridge;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.DownloadManager;
+import android.app.NotificationManager;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.service.notification.StatusBarNotification;
+import android.webkit.CookieManager;
+import android.webkit.MimeTypeMap;
+import android.webkit.PermissionRequest;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Toast;
+
+/** The messages screen of the bridge, in a window of the app itself: it needs no browser on the phone. */
+public class MainActivity extends Activity {
+    /** While the screen is in front, a new message is seen there and needs no notification. */
+    static volatile boolean shown;
+    private static final int PICK = 1, MIC = 2, BELL = 3;
+    private WebView web;
+    private ValueCallback<Uri[]> picked;
+    private PermissionRequest asked;
+    private String host, home;
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        host = getString(R.string.hostName); home = getString(R.string.launchUrl);
+        web = new WebView(this); setContentView(web);
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setMediaPlaybackRequiresUserGesture(false); s.setAllowFileAccess(false);
+        s.setUserAgentString(s.getUserAgentString() + " KutisApp/" + BuildConfig.VERSION_NAME); // the screen sees that the app shows the notifications itself
+        CookieManager.getInstance().setAcceptCookie(true);
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                if (ours(r.getUrl())) return false;
+                try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (ActivityNotFoundException e) { say("אין בטלפון תוכנה שפותחת את הקישור הזה"); }
+                return true;
+            }
+            @Override public void onPageFinished(WebView v, String url) { keepCookie(); }
+            @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                if (!r.isForMainFrame()) return;
+                v.loadDataWithBaseURL(null, "<html dir=rtl><meta name=viewport content='width=device-width'><body style='font-family:sans-serif;text-align:center;padding:48px 24px;background:#f4f6f8;color:#1b3a5c'>"
+                    + "<h2>אין חיבור לגשר</h2><p>בודקים שיש אינטרנט בטלפון ומנסים שוב.</p><p><a href='" + home + "' style='display:inline-block;padding:12px 28px;background:#1b3a5c;color:#fff;border-radius:8px;text-decoration:none'>לנסות שוב</a></p>"
+                    + "<p style='margin-top:48px;font-size:13px;color:#667'>קותיס מערכות תקשורת</p></body></html>", "text/html", "utf-8", null);
+            }
+        });
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> to, FileChooserParams p) {
+                if (picked != null) picked.onReceiveValue(null);
+                picked = to;
+                try { startActivityForResult(p.createIntent().putExtra(Intent.EXTRA_ALLOW_MULTIPLE, p.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE), PICK); }
+                catch (ActivityNotFoundException e) { picked = null; say("אין בטלפון תוכנה לבחירת קבצים"); return false; }
+                return true;
+            }
+            @Override public void onPermissionRequest(PermissionRequest r) {
+                boolean mic = false; for (String x : r.getResources()) if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(x)) mic = true;
+                if (!mic || !ours(r.getOrigin())) { r.deny(); return; }
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) r.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE });
+                else { asked = r; requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, MIC); }
+            }
+            @Override public void onPermissionRequestCanceled(PermissionRequest r) { if (asked == r) asked = null; }
+        });
+        // a file of a message goes to the phone's downloads, with the sign-in of the screen
+        web.setDownloadListener((url, agent, disposition, mime, length) -> {
+            Uri u = Uri.parse(url); if (!ours(u)) return;
+            try {
+                DownloadManager.Request r = new DownloadManager.Request(u); String name = nameOf(url, disposition, mime), kind = MimeTypeMap.getSingleton().getMimeTypeFromExtension(MimeTypeMap.getFileExtensionFromUrl(Uri.encode(name)));
+                r.addRequestHeader("Cookie", String.valueOf(CookieManager.getInstance().getCookie(url))); r.setTitle(name); r.setMimeType(kind != null ? kind : mime);
+                r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                if (Build.VERSION.SDK_INT >= 29) r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name); else r.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, name);
+                ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(r); say("הקובץ יורד: " + name);
+            } catch (RuntimeException e) { say("הקובץ לא ירד"); }
+        });
+        if (state != null) web.restoreState(state); else open(getIntent());
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, BELL);
+        else battery();
+        AlertService.start(this);
+    }
+
+    /** The name the bridge gives the file. It is written in a form that the phone's own helper does not read. */
+    private static String nameOf(String url, String disposition, String mime) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("filename\\*=(?:UTF-8|utf-8)''([^;\\s]+)").matcher(disposition == null ? "" : disposition);
+        if (m.find()) try { String n = java.net.URLDecoder.decode(m.group(1).replace("+", "%2B"), "UTF-8").replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim(); if (!n.isEmpty()) return n; } catch (Exception e) { /* the helper's guess below */ }
+        return URLUtil.guessFileName(url, disposition, mime);
+    }
+    private boolean ours(Uri u) { return u != null && Uri.parse(home).getScheme().equals(u.getScheme()) && host.equalsIgnoreCase(u.getHost()); }
+    private void say(String text) { Toast.makeText(this, text, Toast.LENGTH_LONG).show(); }
+
+    /** A notification that was touched opens its chat; a link to the bridge opens here too. */
+    private void open(Intent i) {
+        String wa = i == null ? null : i.getStringExtra("wa"); Uri link = i == null ? null : i.getData();
+        if (wa != null && !wa.isEmpty()) {
+            String now = web.getUrl();
+            // a screen that is already open moves to the chat by itself, so that Back still leads to the list
+            if (now != null && now.startsWith(home)) web.evaluateJavascript("(function(w){if(decodeURIComponent(location.hash.slice(1))!==w)location.hash=encodeURIComponent(w)})(" + org.json.JSONObject.quote(wa) + ")", null);
+            else web.loadUrl(home + "#" + Uri.encode(wa));
+        }
+        else if (ours(link)) web.loadUrl(link.toString());
+        else if (web.getUrl() == null) web.loadUrl(home);
+    }
+
+    /** The service that watches for new messages works with the sign-in of the screen. */
+    private void keepCookie() {
+        String c = CookieManager.getInstance().getCookie(home); SharedPreferences p = getSharedPreferences("app", MODE_PRIVATE);
+        if (c == null) c = "";
+        if (!c.equals(p.getString("cookie", ""))) { p.edit().putString("cookie", c).apply(); AlertService.start(this); }
+        CookieManager.getInstance().flush();
+    }
+
+    /** A phone that saves battery cuts the app off from the network while its screen is dark: asked once to leave this app alone. */
+    private void battery() {
+        SharedPreferences p = getSharedPreferences("app", MODE_PRIVATE); if (p.getBoolean("battery", false)) return;
+        p.edit().putBoolean("battery", true).apply();
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE); if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) return;
+        try { startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()))); } catch (RuntimeException e) { /* a phone without this screen */ }
+    }
+
+    @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); setIntent(i); open(i); }
+    @Override protected void onSaveInstanceState(Bundle out) { super.onSaveInstanceState(out); web.saveState(out); }
+    @Override protected void onResume() {
+        super.onResume(); shown = true; web.onResume();
+        NotificationManager n = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        try { for (StatusBarNotification s : n.getActiveNotifications()) if (s.getId() != AlertService.ID) n.cancel(s.getId()); } catch (RuntimeException e) { /* nothing to clear */ }
+    }
+    @Override protected void onPause() { shown = false; keepCookie(); super.onPause(); }
+    @Override protected void onDestroy() { shown = false; if (picked != null) picked.onReceiveValue(null); web.destroy(); super.onDestroy(); }
+    /** Back leaves an open chat for the list, and leaves the list for the phone. The screen is told directly: the browser inside skips pages that were opened without a touch. */
+    @Override public void onBackPressed() {
+        String u = web.getUrl(); int h = u == null ? -1 : u.indexOf('#');
+        if (u != null && u.startsWith(home) && h >= 0 && h < u.length() - 1) web.evaluateJavascript("history.replaceState(null,'','/m');window.dispatchEvent(new PopStateEvent('popstate'))", null);
+        else if (u != null && !u.startsWith(home) && web.canGoBack()) web.goBack();
+        else super.onBackPressed();
+    }
+
+    @Override protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code != PICK || picked == null) return;
+        Uri[] files = null;
+        if (result == RESULT_OK && data != null) {
+            if (data.getClipData() != null) { files = new Uri[data.getClipData().getItemCount()]; for (int i = 0; i < files.length; i++) files[i] = data.getClipData().getItemAt(i).getUri(); }
+            else if (data.getData() != null) files = new Uri[] { data.getData() };
+        }
+        picked.onReceiveValue(files); picked = null;
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+        super.onRequestPermissionsResult(code, names, results);
+        boolean yes = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+        if (code == MIC && asked != null) { if (yes) asked.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE }); else { asked.deny(); say("בלי אישור למיקרופון אי אפשר להקליט"); } asked = null; }
+        if (code == BELL) { if (!yes) say("בלי האישור לא יופיעו התראות על הודעות חדשות"); battery(); }
+    }
+}

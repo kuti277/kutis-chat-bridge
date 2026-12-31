@@ -213,6 +213,7 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
     }),
     'POST app/react': (b) => bad(async () => { if (String(b.wa).startsWith('mail:')) throw new Error("במייל אין תגובות באימוג'י"); if (!wa.ready()) throw new Error('הוואטסאפ של הגשר לא מחובר כרגע'); await bridge.react(String(b.wa), String(b.key), String(b.text || '').slice(0, 16)); return {}; }),
     'POST app/push': (b) => bad(() => { app.subscribe(b); return { phones: app.phones() }; }),
+    'GET app/alerts': (q) => app.alerts(q.after),
     'POST app/push/remove': (b) => { app.unsubscribe(b.endpoint); return {}; },
     'POST mail': (b) => bad(() => mail.save({ ...b, plain: !!b.plain && LOOPBACK.has(String(b.smtpHost)) && LOOPBACK.has(String(b.imapHost)) })),
     'POST mail/forget': () => { mail.forget(); return {}; },

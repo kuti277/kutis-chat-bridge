@@ -126,6 +126,18 @@ export function createApp({ db, dir, send = fetch, now = Date.now }) {
     },
     unsubscribe(endpoint) { db.run('DELETE FROM pushsubs WHERE endpoint=?', String(endpoint)); },
     phones: () => db.one('SELECT COUNT(*) n FROM pushsubs').n,
+    /** For the phone app, which shows its notifications itself: the messages that came after the one it knows, without what the owner wrote and what was read meanwhile. */
+    alerts(after) {
+      const top = db.one('SELECT MAX(id) n FROM msgs').n || 0, from = Number(after);
+      if (after === undefined || after === '' || !Number.isInteger(from) || from < 0 || from > top) return { last: top, alerts: [] }; // a phone that starts now, or a bridge that began anew
+      const out = [];
+      for (const m of db.all('SELECT id, wa, author, text, fname FROM msgs WHERE id>? AND mine=0 AND old=0 ORDER BY id DESC LIMIT 40', from).reverse()) {
+        const letter = m.wa.startsWith(MAIL), c = letter ? db.one('SELECT name, addr, seen FROM mailbox WHERE addr=?', m.wa.slice(MAIL.length)) : db.one('SELECT name, is_group, seen FROM links WHERE wa=?', m.wa);
+        if (!c || m.id <= (c.seen || 0)) continue;
+        out.push({ id: m.id, wa: m.wa, title: c.name || c.addr || 'הודעה חדשה', body: `${c.is_group && m.author ? `${m.author}: ` : ''}${snippet(letter ? m.text.replace(/\*/g, '') : m.text, 140) || (m.fname ? '📎 קובץ' : '')}` });
+      }
+      return { last: top, alerts: out };
+    },
     listen(fn) { ears.add(fn); return () => ears.delete(fn); },
     idle: () => pushing,
     /** Old messages go, and so do files that no message points at; when the folder is too full, the oldest files go first. */

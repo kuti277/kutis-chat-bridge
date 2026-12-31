@@ -143,7 +143,8 @@ async function record() {
 const canPush = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
 const keyBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 async function bell() {
-  const b = $('#bell'); if (!canPush() || !pushKey) { b.hidden = false; b.textContent = 'התראות'; b.onclick = () => toast(window.isSecureContext ? 'הדפדפן הזה לא תומך בהתראות' : 'התראות פועלות רק בכתובת מאובטחת שהדפדפן סומך עליה', true); return; }
+  const b = $('#bell'); if (/ KutisApp\//.test(navigator.userAgent)) { b.hidden = true; return; } // the phone app shows the notifications itself
+  if (!canPush() || !pushKey) { b.hidden = false; b.textContent = 'התראות'; b.onclick = () => toast(window.isSecureContext ? 'הדפדפן הזה לא תומך בהתראות' : 'התראות פועלות רק בכתובת מאובטחת שהדפדפן סומך עליה', true); return; }
   let reg, sub; try { reg = await navigator.serviceWorker.register('/sw.js'); sub = await reg.pushManager.getSubscription(); } catch { b.hidden = false; b.textContent = 'התראות'; b.onclick = () => toast('הדפדפן הזה לא מאפשר התראות לדף הזה', true); return; }
   b.hidden = false; b.textContent = sub ? 'התראות פועלות' : 'הפעלת התראות';
   if (sub) api('app/push', sub.toJSON()).catch(() => {}); // the bridge may have forgotten this phone
@@ -163,7 +164,7 @@ function login(setup) {
     el('b', {}, 'הודעות הגשר'), el('label', { htmlFor: 'pw' }, 'סיסמת הגשר'), p, el('button', { className: 'send' }, 'כניסה'), el('small', {}, 'קותיס מערכות תקשורת')));
   document.body.style.display = 'grid'; p.focus();
   // a phone that opened the screen in its browser is offered the app, when the bridge has one
-  if (/Android/i.test(navigator.userAgent) && !matchMedia('(display-mode: standalone)').matches) fetch('/health').then((r) => r.json()).then((h) => { if (h.app) document.querySelector('form.login small').before(el('a', { href: '/app.apk', className: 'getapp' }, 'הורדת האפליקציה לאנדרואיד')); }).catch(() => {});
+  if (/Android/i.test(navigator.userAgent) && !/ KutisApp\//.test(navigator.userAgent) && !matchMedia('(display-mode: standalone)').matches) fetch('/health').then((r) => r.json()).then((h) => { if (h.app) document.querySelector('form.login small').before(el('a', { href: '/app.apk', className: 'getapp' }, 'הורדת האפליקציה לאנדרואיד')); }).catch(() => {});
 }
 
 $('#find').oninput = drawChats;
@@ -180,7 +181,8 @@ $('#mic').onclick = act(record);
 $('#reply button').onclick = () => { reply = null; showReply(); };
 window.onpopstate = () => go(decodeURIComponent(location.hash.slice(1)), false);
 navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.wa) go(e.data.wa); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh().catch(() => {}); load().catch(() => {}); } });
+// a chat that stood open while the screen was away counts as read once the screen is looked at again
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh().then(() => { if (now && chats.find((c) => c.wa === now)?.unread) api('app/seen', { wa: now }).catch(() => {}); }).catch(() => {}); load().catch(() => {}); } });
 
 let timer;
 function follow() {

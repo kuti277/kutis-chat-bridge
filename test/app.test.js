@@ -105,6 +105,18 @@ test('words written in the messages screen go out to WhatsApp and to Chat as the
   } finally { r.end(); }
 });
 
+test('the phone app asks what came since the message it knows: not the owner\'s words, not old messages, not what was read', async () => {
+  const r = rig();
+  try {
+    assert.deepEqual(r.app.alerts(), { last: 0, alerts: [] });
+    await r.from({ conversation: 'ראשונה' }); await r.settle();
+    const a = r.app.alerts(0); assert.deepEqual(a.alerts.map((x) => [x.wa, x.title, x.body]), [[GROUP, 'משפחה', 'יוסי לוי: ראשונה']]); assert.equal(a.last, a.alerts[0].id);
+    assert.deepEqual(r.app.alerts(), { last: a.last, alerts: [] }, 'a phone that starts now gets nothing old'); assert.deepEqual(r.app.alerts(a.last).alerts, []); assert.deepEqual(r.app.alerts(a.last + 50), { last: a.last, alerts: [] }, 'a bridge that began anew'); assert.deepEqual(r.app.alerts('x').alerts, []);
+    await r.from({ conversation: 'שלי' }, { fromMe: true }); r.app.hear(r.link(), { waId: 'OLD', author: 'יוסי לוי', text: 'ישנה', past: true }); await r.from({ conversation: 'שנייה' }); await r.settle();
+    assert.deepEqual(r.app.alerts(a.last).alerts.map((x) => x.body), ['יוסי לוי: שנייה']);
+    r.app.seen(GROUP); assert.deepEqual(r.app.alerts(a.last).alerts, [], 'read on another screen');
+  } finally { r.end(); }
+});
 test('the messages screen over the server: pages, chats, sending with a file, the file back in pieces, and a sign-in that survives a restart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'kcb-test-')), boot = async (o = {}) => { const g = fakeGoogle(), s = await startServer({ port: 0, data: dir, waFactory: () => fakeWa(), googleFetch: g.fetch, mailEvery: 3_600_000, ...o }); return { ...s, g, url: `http://127.0.0.1:${s.port}` }; };
   const post = (u, b, h = {}) => fetch(u, { method: 'POST', headers: { 'content-type': 'application/json', ...h }, body: JSON.stringify(b) }), G = '1@g.us';
@@ -115,6 +127,7 @@ test('the messages screen over the server: pages, chats, sending with a file, th
     s.db.set('g_client', { id: 'c', secret: 's' }); s.db.set('g_token', 'r'); s.db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'א' });
     await s.bridge.fromWhatsApp({ ids: [G], id: 'LIVE', fromMe: false, authors: ['9@lid'], author: 'דנה', isGroup: true, chatName: 'משפחה', at: Date.now(), raw: { key: { id: 'LIVE', remoteJid: G }, message: { conversation: 'שלום' } } }); await s.bridge.idle();
     const first = await (await fetch(`${s.url}/api/app/chats`)).json(); assert.deepEqual(first.chats.map((c) => [c.wa, c.name, c.unread, c.last]), [[G, 'משפחה', 1, 'דנה: שלום']]); assert.match(first.push, /^[\w-]{87}$/);
+    assert.deepEqual((await (await fetch(`${s.url}/api/app/alerts?after=0`)).json()).alerts.map((x) => [x.wa, x.title, x.body]), [[G, 'משפחה', 'דנה: שלום']]);
     assert.equal((await post(`${s.url}/api/app/seen`, { wa: G })).status, 200); assert.equal((await (await fetch(`${s.url}/api/app/chats`)).json()).chats[0].unread, 0);
 
     const up = await fetch(`${s.url}/api/app/upload?name=${encodeURIComponent('דף.html')}&type=text/html`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: '<script>alert(1)</script>' }); assert.equal(up.status, 200); const { token } = await up.json();

@@ -1,4 +1,4 @@
-// The Android app of the bridge's messages screen: it opens the screen full-size, as a Trusted Web Activity.
+// The Android app of the bridge's messages screen: it opens the screen in a window of its own and shows a notification for a new message.
 // The address of the bridge is given when building, and so is the key that signs the app:
 //   gradle assembleRelease -PbridgeHost=name.example.com -PkeyProps=/path/keystore.properties
 // keystore.properties holds: storeFile, storePassword, keyAlias, keyPassword. It stays out of the repository.
@@ -7,10 +7,13 @@ plugins { id 'com.android.application' }
 def APP = 'il.kutis.chatbridge'
 def host = (project.findProperty('bridgeHost') ?: '').toString().trim().toLowerCase()
 if (!(host ==~ /[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?/)) throw new GradleException('Give the address of the bridge: -PbridgeHost=name.example.com')
+// -PbridgeScheme=http is only for trying the app against a bridge on the developer's own computer
+def scheme = (project.findProperty('bridgeScheme') ?: 'https').toString()
+if (!(scheme in ['https', 'http'])) throw new GradleException('bridgeScheme is https or http')
 def key = new Properties()
 if (project.hasProperty('keyProps')) file(project.property('keyProps')).withInputStream { key.load(it) }
 
-/** The mark of the key that signs the app. The bridge shows it to the browser, and so the browser hides its address bar. */
+/** The mark of the key that signs the app. The bridge shows it to the phone, and so a link to the bridge opens in the app. */
 def mark = ''
 if (key.storeFile) {
     def ks = java.security.KeyStore.getInstance(new File(key.storeFile.toString()), key.storePassword.toString().toCharArray())
@@ -38,8 +41,8 @@ android {
         versionCode((project.findProperty('appCode') ?: '1') as int)
         versionName((project.findProperty('appVersion') ?: '1.0').toString())
         resValue 'string', 'hostName', host.split(':')[0]
-        resValue 'string', 'launchUrl', "https://${host}/m"
-        resValue 'string', 'providerAuthority', "${APP}.fileprovider"
+        resValue 'string', 'launchUrl', "${scheme}://${host}/m"
+        manifestPlaceholders = [cleartext: (scheme == 'http').toString()]
         resValue 'string', 'assetStatements', """[{ \\"relation\\": [\\"delegate_permission/common.handle_all_urls\\"], \\"target\\": { \\"namespace\\": \\"web\\", \\"site\\": \\"https://${host}\\" } }]"""
     }
     signingConfigs {
@@ -50,9 +53,10 @@ android {
     buildTypes {
         release { minifyEnabled false; if (key.storeFile) signingConfig signingConfigs.release }
     }
+    buildFeatures { buildConfig true }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     lint { checkReleaseBuilds false; abortOnError false }
 }
 // the same mark goes inside the app, as assets/assetlinks.json: the bridge reads it from the file that is uploaded to it
 if (mark) androidComponents { onVariants(selector().all()) { v -> v.sources.assets?.addGeneratedSourceDirectory(links, { it.out }) } }
 
-dependencies { implementation 'com.google.androidbrowserhelper:androidbrowserhelper:2.8.0' }
