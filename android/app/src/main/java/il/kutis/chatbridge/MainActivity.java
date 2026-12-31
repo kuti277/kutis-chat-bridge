@@ -94,8 +94,8 @@ public class MainActivity extends Activity {
             @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
                 if (!r.isForMainFrame()) return;
                 v.loadDataWithBaseURL(null, "<html dir=rtl><meta name=viewport content='width=device-width'><body style='font-family:sans-serif;text-align:center;padding:48px 24px;background:#f4f6f8;color:#1b3a5c'>"
-                    + "<h2>אין חיבור לגשר</h2><p>בודקים שיש אינטרנט בטלפון ומנסים שוב.</p><p><a href='" + home + "' style='display:inline-block;padding:12px 28px;background:#1b3a5c;color:#fff;border-radius:8px;text-decoration:none'>לנסות שוב</a></p>"
-                    + "<p style='margin-top:48px;font-size:13px;color:#667'>קותיס מערכות תקשורת</p></body></html>", "text/html", "utf-8", null);
+                    + "<h2>אין חיבור לגשר</h2><p>בודקים שיש אינטרנט בטלפון. האפליקציה מנסה שוב לבד כל כמה שניות.</p><p><a href='" + home + "' style='display:inline-block;padding:12px 28px;background:#1b3a5c;color:#fff;border-radius:8px;text-decoration:none'>לנסות שוב</a></p>"
+                    + "<p style='margin-top:48px;font-size:13px;color:#667'>קותיס מערכות תקשורת</p><script>setTimeout(function(){location.replace('" + home + "')},5000)</script></body></html>", "text/html", "utf-8", null);
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -223,7 +223,8 @@ public class MainActivity extends Activity {
         go.setEnabled(false); go.setText("בודק…");
         new Thread(() -> {
             String no = null, cookie = null;
-            try {
+            for (int turn = 0; turn < 2; turn++) try { // a first try that found no line gets a second one
+                no = null; if (turn > 0) Thread.sleep(1500);
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(home.substring(0, home.length() - 2) + "/api/login").openConnection();
                 try {
                     c.setConnectTimeout(15_000); c.setReadTimeout(15_000); c.setRequestMethod("POST"); c.setDoOutput(true); c.setRequestProperty("Content-Type", "application/json");
@@ -235,7 +236,8 @@ public class MainActivity extends Activity {
                         try (java.io.InputStream in = c.getErrorStream()) { if (in != null) { java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream(); byte[] buf = new byte[2048]; for (int n; (n = in.read(buf)) > 0 && b.size() < 8192;) b.write(buf, 0, n); String said = new org.json.JSONObject(b.toString("UTF-8")).optString("error"); if (!said.isEmpty()) no = said; } } catch (Exception e) { /* the short words above */ }
                     }
                 } finally { c.disconnect(); }
-            } catch (Exception e) { no = "אין חיבור לגשר. בודקים שיש אינטרנט ומנסים שוב"; }
+                break;
+            } catch (Exception e) { no = "אין חיבור לגשר. בודקים שיש אינטרנט ומנסים שוב (" + e.getClass().getSimpleName() + ")"; }
             final String why = no, mine = cookie;
             runOnUiThread(() -> {
                 go.setEnabled(true); go.setText("כניסה"); if (why != null) { say(why); return; }
@@ -261,6 +263,7 @@ public class MainActivity extends Activity {
     @Override protected void onStop() { if (door.getVisibility() != View.VISIBLE && !asking) left = SystemClock.elapsedRealtime(); super.onStop(); }
     @Override protected void onResume() {
         super.onResume(); shown = true; web.onResume(); if (door.getVisibility() == View.VISIBLE) knock();
+        AlertService.start(this); // the owner is looking: a watch that lost its line asks the bridge now
         NotificationManager n = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         try { for (StatusBarNotification s : n.getActiveNotifications()) if (s.getId() != AlertService.ID) n.cancel(s.getId()); } catch (RuntimeException e) { /* nothing to clear */ }
     }

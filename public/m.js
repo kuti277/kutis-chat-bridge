@@ -9,7 +9,8 @@ function el(tag, props = {}, ...kids) {
 let toastTimer;
 function toast(text, bad) { const t = $('#toast'); t.textContent = text; t.className = bad ? 'bad' : ''; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, bad ? 8000 : 3000); }
 async function api(path, body) {
-  let r; try { r = await fetch(`/api/${path}`, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); } catch { throw new Error('אין חיבור לגשר'); }
+  let r; // a phone that just woke has no line for a moment: a question is asked again, but what was sent is never sent twice
+  for (let i = 0; ; i++) { try { r = await fetch(`/api/${path}`, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); break; } catch { if (body || i >= 2) throw new Error('אין חיבור לגשר'); await new Promise((d) => { setTimeout(d, 700 * (i + 1)); }); } }
   const j = await r.json().catch(() => ({}));
   if (r.status === 401) { login(j.setup); throw new Error('צריך להיכנס'); }
   if (!r.ok) throw new Error(j.error || 'שגיאה'); return j;
@@ -267,4 +268,11 @@ function follow() {
   es.onerror = () => { if (es.readyState === EventSource.CLOSED) setTimeout(follow, 5000); };
   setInterval(() => { if (!document.hidden) changed(''); }, 60_000); // in case a line was missed while the connection was down
 }
-refresh().then(() => { go(decodeURIComponent(location.hash.slice(1)), false); follow(); }).catch((e) => { if (!signedOut) toast(e.message, true); });
+/* The first look at the bridge. Without a line the screen says so, keeps asking, and comes up by itself when the line is back. */
+(async () => {
+  for (;;) {
+    try { await refresh(); break; } catch { if (signedOut) return; const s = $('#state'); s.hidden = false; s.textContent = 'אין כרגע חיבור לגשר. מנסה שוב…'; drawChats(); await new Promise((d) => { setTimeout(d, 3000); }); }
+  }
+  go(decodeURIComponent(location.hash.slice(1)), false); follow();
+})();
+window.addEventListener('online', () => { refresh().catch(() => {}); load().catch(() => {}); });

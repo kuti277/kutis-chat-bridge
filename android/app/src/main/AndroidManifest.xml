@@ -2,6 +2,8 @@
 <!-- The messages screen in a window of the app itself, and a service that shows a notification for a new message. No browser and no Google services are needed on the phone. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- to know when the phone has a line again, and ask the bridge at once -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- recording a voice message in the screen -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />

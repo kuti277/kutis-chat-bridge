@@ -41,6 +41,9 @@ public class AlertService extends Service implements Runnable {
     private volatile HttpURLConnection open;
     private Thread thread;
     private String base, state = "";
+    /** Since when the bridge does not answer; 0 while it does. A line that drops for a moment is no news for the owner. */
+    private long failing;
+    private android.net.ConnectivityManager.NetworkCallback net;
 
     static void start(Context c) {
         Intent i = new Intent(c, AlertService.class);
@@ -62,6 +65,11 @@ public class AlertService extends Service implements Runnable {
         } catch (RuntimeException e) { stopSelf(); return; }
         awake = ((PowerManager) getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "kutis:ask"); awake.setReferenceCounted(false);
         on = true; thread = new Thread(this, "alerts"); thread.start();
+        try { // the phone has a line again: the bridge is asked now, not at the end of the wait
+            android.net.ConnectivityManager m = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            net = new android.net.ConnectivityManager.NetworkCallback() { @Override public void onAvailable(android.net.Network n) { Thread t = thread; if (t != null && open == null) t.interrupt(); } };
+            m.registerDefaultNetworkCallback(net);
+        } catch (RuntimeException e) { net = null; }
     }
 
     /** A new sign-in, a change of the battery switch, or the saver's clock: the bridge is asked at once. */
@@ -81,7 +89,9 @@ public class AlertService extends Service implements Runnable {
     }
     private void rest() { try { if (awake != null && awake.isHeld()) awake.release(); } catch (RuntimeException e) { /* already let go */ } }
 
-    @Override public void onDestroy() { on = false; HttpURLConnection c = open; if (c != null) c.disconnect(); if (thread != null) thread.interrupt(); super.onDestroy(); }
+    private boolean online() { try { android.net.ConnectivityManager m = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE); return m == null || m.getActiveNetwork() != null; } catch (RuntimeException e) { return true; } }
+
+    @Override public void onDestroy() { if (net != null) try { ((android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE)).unregisterNetworkCallback(net); } catch (RuntimeException e) { /* never registered */ } on = false; HttpURLConnection c = open; if (c != null) c.disconnect(); if (thread != null) thread.interrupt(); super.onDestroy(); }
 
     private Notification.Builder builder(String channel) { return Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, channel) : new Notification.Builder(this); }
 
@@ -146,13 +156,16 @@ public class AlertService extends Service implements Runnable {
             SharedPreferences p = getSharedPreferences("app", MODE_PRIVATE); String cookie = p.getString("cookie", ""); saving = p.getBoolean("saver", false);
             try {
                 if (!cookie.contains("kbridge=")) { say("כדי לקבל התראות פותחים את האפליקציה ונכנסים"); rest(); Thread.sleep(60_000); continue; }
-                fetch(cookie); wait = 3_000;
+                fetch(cookie); wait = 3_000; failing = 0;
                 if (saving) { say("חיסכון בסוללה: בודקת הודעות כל 5 דקות"); again(); rest(); Thread.sleep(EVERY + 60_000); continue; }
                 listen(cookie);
             } catch (SignedOut e) {
                 p.edit().remove("cookie").apply();
             } catch (IOException e) {
-                if (on && saving == p.getBoolean("saver", false)) say("אין חיבור לגשר, מנסה שוב"); // a line cut by the battery switch is no fault
+                if (on && saving == p.getBoolean("saver", false)) { // a line cut by the battery switch is no fault
+                    long t = SystemClock.elapsedRealtime(); if (failing == 0) failing = t;
+                    if (!online()) say("מחכה לאינטרנט בטלפון"); else if (t - failing > 120_000) say("אין חיבור לגשר, מנסה שוב"); // said only when it lasts
+                }
             } catch (InterruptedException e) { continue; }
             if (saving) again();
             rest();
