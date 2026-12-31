@@ -105,6 +105,34 @@ test('words written in the messages screen go out to WhatsApp and to Chat as the
   } finally { r.end(); }
 });
 
+test('the owner corrects and takes back his own words from the messages screen: WhatsApp, Chat and the screen follow, and nobody else\'s message can be touched', async () => {
+  const r = rig();
+  try {
+    await r.from({ conversation: 'מי בא היום?' }); await r.settle();
+    const l = r.link(), key = r.bridge.write(GROUP, { text: 'אני בה' }); r.app.wrote(l, key, { author: 'קותיס', text: 'אני בה' });
+    await assert.rejects(r.bridge.change(GROUP, 'never-sent', 'אני בא'), /עוד בדרך/, 'a message WhatsApp never got cannot be changed');
+    await r.settle(); const posted = r.g.messages.length, n = r.wa.sent.length;
+    await assert.rejects(r.bridge.change(GROUP, 'W1', 'שלי'), /רק הודעה שלך/); await assert.rejects(r.bridge.change(GROUP, 'W1', null), /רק הודעה שלך/); await assert.rejects(r.bridge.change(GROUP, key, '  '), /אין מה לשמור/);
+    await r.bridge.change(GROUP, key, 'אני בא');
+    const fix = r.wa.sent.at(-1); assert.equal(r.wa.sent.length, n + 1); assert.deepEqual(fix.content.edit, { remoteJid: GROUP, id: key, fromMe: true }); assert.equal(fix.content.text, '*קותיס*\nאני בא', 'the name the bridge wrote above the words stays');
+    assert.deepEqual(r.app.messages(GROUP).filter((m) => m.mine).map((m) => [m.text, m.edited]), [['אני בא', true]], 'the screen shows it at once');
+    await r.settle(); assert.equal(r.g.messages.length, posted, 'no second message in Chat'); assert.match(r.g.messages.at(-1).text, /אני בא/); assert.match(r.g.messages.at(-1).text, /נערך/); assert.equal(r.wa.sent.length, n + 1, 'the correction does not come back to WhatsApp');
+
+    const kept = r.app.keep(Buffer.from('%PDF-1.4 small')), k2 = r.bridge.write(GROUP, { text: 'שני קבצים', files: [{ path: kept.path, mime: 'application/pdf', name: 'א.pdf', size: 14 }, { path: kept.path, mime: 'application/pdf', name: 'ב.pdf', size: 14 }] });
+    r.app.wrote(l, k2, { author: 'קותיס', text: 'שני קבצים', files: [{ ...kept, mime: 'application/pdf', name: 'א.pdf', size: 14 }, { ...kept, mime: 'application/pdf', name: 'ב.pdf', size: 14 }] }); await r.settle();
+    const before = r.wa.sent.length, inChat = r.g.messages.length, parts = r.wa.sent.slice(-2).map((x) => x.id); assert.equal(r.app.messages(GROUP).length, 4);
+    await r.bridge.change(GROUP, k2, null);
+    assert.deepEqual(r.wa.sent.slice(before).map((x) => x.content.delete), parts.map((id) => ({ remoteJid: GROUP, id, fromMe: true })), 'every WhatsApp message it became is taken back'); assert.equal(parts[0], k2);
+    assert.deepEqual(r.app.messages(GROUP).map((m) => m.text), ['מי בא היום?', 'אני בא'], 'gone from the screen at once');
+    await r.settle(); assert.equal(r.g.messages.length, inChat - 2, 'and from Chat'); assert.equal(r.wa.sent.length, before + 2);
+
+    // what the owner wrote on the phone itself is his too; there the bridge added no name
+    await r.from({ conversation: 'מהטלפון' }, { id: 'MINE', fromMe: true, authors: [], author: '' }); await r.settle();
+    await r.bridge.change(GROUP, 'MINE', 'מהטלפון, מתוקן'); assert.equal(r.wa.sent.at(-1).content.text, 'מהטלפון, מתוקן'); assert.equal(r.wa.sent.at(-1).content.edit.id, 'MINE'); await r.settle();
+    assert.equal(r.app.messages(GROUP).at(-1).text, 'מהטלפון, מתוקן'); assert.deepEqual(errors(r), []);
+  } finally { r.end(); }
+});
+
 test('the phone app asks what came since the message it knows: not the owner\'s words, not old messages, not what was read', async () => {
   const r = rig();
   try {
@@ -140,6 +168,19 @@ test('the messages screen over the server: pages, chats, sending with a file, th
     assert.equal((await fetch(`${s.url}/api/app/file?id=99999`)).status, 404);
     assert.equal((await post(`${s.url}/api/app/push`, { endpoint: 'https://192.168.1.1/x', keys: {} })).status, 400);
     assert.equal((await post(`${s.url}/api/app/react`, { wa: G, key: 'LIVE', text: '👍' })).status, 200); assert.deepEqual((await (await fetch(`${s.url}/api/app/messages?wa=${encodeURIComponent(G)}`)).json())[0].reacts.map((x) => x.text), ['👍']);
+    // correcting and taking back over the server: only the owner's own words, and only while WhatsApp still allows it
+    const mine = (await (await fetch(`${s.url}/api/app/messages?wa=${encodeURIComponent(G)}`)).json())[1];
+    assert.equal((await post(`${s.url}/api/app/edit`, { wa: G, key: 'LIVE', text: 'x' })).status, 400); assert.equal((await post(`${s.url}/api/app/delete`, { wa: G, key: 'LIVE' })).status, 400); assert.equal((await post(`${s.url}/api/app/delete`, { wa: G, key: 'nothing' })).status, 400);
+    const noEdit = await post(`${s.url}/api/app/edit`, { wa: G, key: mine.key, text: 'x' }); assert.equal(noEdit.status, 400); assert.match((await noEdit.json()).error, /רק הודעת טקסט/);
+    const plain = await (await post(`${s.url}/api/app/send`, { wa: G, text: 'טעות' })).json(); await s.bridge.idle(); await s.bridge.tick(); await s.bridge.idle();
+    assert.equal((await post(`${s.url}/api/app/edit`, { wa: G, key: plain.key, text: 'תיקון' })).status, 200); assert.deepEqual((await (await fetch(`${s.url}/api/app/messages?wa=${encodeURIComponent(G)}`)).json()).at(-1).text, 'תיקון');
+    s.db.run('UPDATE msgs SET at=? WHERE wa_id=?', Date.now() - 16 * 60_000, plain.key); const late = await post(`${s.url}/api/app/edit`, { wa: G, key: plain.key, text: 'שוב' }); assert.equal(late.status, 400); assert.match((await late.json()).error, /רבע השעה/);
+    assert.equal((await post(`${s.url}/api/app/delete`, { wa: G, key: plain.key })).status, 200); assert.equal((await post(`${s.url}/api/app/delete`, { wa: G, key: mine.key })).status, 200); await s.bridge.idle(); await s.bridge.tick(); await s.bridge.idle();
+    assert.deepEqual((await (await fetch(`${s.url}/api/app/messages?wa=${encodeURIComponent(G)}`)).json()).map((m) => m.text), ['שלום']);
+    // a new chat and a follower by mail, from the screen
+    assert.deepEqual(await (await fetch(`${s.url}/api/app/groups`)).json(), { groups: [] }); const noNum = await post(`${s.url}/api/app/open`, { phone: '12' }); assert.equal(noNum.status, 400); assert.match((await noNum.json()).error, /לא תקין/);
+    const none = await post(`${s.url}/api/app/open`, { phone: '050-1234567' }); assert.equal(none.status, 400); assert.match((await none.json()).error, /אין וואטסאפ/);
+    assert.deepEqual(await (await fetch(`${s.url}/api/app/followers?wa=${encodeURIComponent(G)}`)).json(), { box: false, list: [] }); const noBox = await post(`${s.url}/api/app/follow`, { wa: G, email: 'a@b.co', name: 'א' }); assert.equal(noBox.status, 400); assert.match((await noBox.json()).error, /תיבת המייל/);
     const ev = await fetch(`${s.url}/api/app/events`), reader = ev.body.getReader(); assert.match(ev.headers.get('content-type'), /text\/event-stream/); await reader.read();
     await post(`${s.url}/api/app/seen`, { wa: G }); assert.match(new TextDecoder().decode((await reader.read()).value), /"wa":"1@g\.us"/); await reader.cancel();
     await s.close();
@@ -151,6 +192,41 @@ test('the messages screen over the server: pages, chats, sending with a file, th
     await s.close(); s = await boot({ host: '0.0.0.0', password: 'long-enough-pw' });
     assert.equal((await fetch(`${s.url}/api/app/chats`, { headers: { cookie } })).status, 200, 'the phone stays signed in after the nightly update'); assert.equal((await fetch(`${s.url}/api/app/chats`, { headers: { cookie: 'kbridge=other' } })).status, 401);
   } finally { await s.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('a new chat by what is typed: a number is looked up in WhatsApp, an address is checked and gets a WhatsApp group and its mail; a new name reaches WhatsApp and Chat', async () => {
+  const { fakeMail } = await import('./fakes.js');
+  const dir = mkdtempSync(join(tmpdir(), 'kcb-new-')), w = fakeWa(), g = fakeGoogle(), m = await fakeMail(), asked = []; w.numbers = ['972501234567', '972507777777'];
+  const mx = async (d) => { asked.push(d); if (d === 'nothing.test') throw Object.assign(new Error('no'), { code: 'ENOTFOUND' }); if (d === 'offline.test') throw Object.assign(new Error('slow'), { code: 'ETIMEOUT' }); return [{ exchange: `mx.${d}`, priority: 1 }]; };
+  const s = await startServer({ port: 0, data: dir, waFactory: () => w, googleFetch: g.fetch, mailEvery: 3_600_000, mx }), url = `http://127.0.0.1:${s.port}`;
+  const post = (p, b) => fetch(`${url}/api/${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) }), j = async (p, b) => { const r = await post(p, b); return { status: r.status, ...(await r.json()) }; };
+  const chats = async () => (await (await fetch(`${url}/api/app/chats`)).json()).chats;
+  try {
+    s.db.set('g_client', { id: 'c', secret: 's' }); s.db.set('g_token', 'r'); s.db.set('g_account', { id: '1', email: 'me@firma.co.il', domain: 'firma.co.il', name: 'א' });
+    assert.match((await j('app/new', { to: 'שלום' })).error, /מספר טלפון או כתובת מייל/); assert.match((await j('app/new', { to: '050-9999999' })).error, /אין וואטסאפ/);
+    const p = await j('app/new', { to: '050-1234567' }); assert.deepEqual([p.status, p.kind, p.old, p.wa], [200, 'phone', false, '972501234567@s.whatsapp.net']);
+    assert.deepEqual((await chats()).map((c) => [c.name, c.group]), [['+972501234567', false]], 'the chat is called by its number'); assert.deepEqual(g.spaces.map((x) => x.displayName), ['+972501234567'], 'and has its space in Chat');
+    assert.equal((await j('app/new', { to: '0501234567' })).old, true); assert.equal(g.spaces.length, 1);
+
+    assert.match((await j('app/new', { to: 'dana@example.test' })).error, /תיבת המייל/, 'without a mailbox of the bridge there is no mail'); assert.equal((await j('mail', m.settings)).status, 200);
+    assert.match((await j('app/new', { to: 'dana@nothing.test' })).error, /אין תיבת מייל/); assert.match((await j('app/new', { to: 'dana@@x' })).error, /לא תקינה/); assert.match((await j('app/new', { to: m.user })).error, /של הגשר עצמו/);
+    const only = await j('app/new', { to: 'ron@offline.test' }); assert.deepEqual([only.status, only.kind, only.wa], [200, 'letters', 'mail:ron@offline.test'], 'a name service that does not answer turns no address away; without the second number there is only mail');
+    assert.equal((await j('settings', { relayPhone: '050-7777777' })).status, 200);
+    const made = await j('app/new', { to: 'Dana@Example.test' }); assert.deepEqual([made.status, made.kind, made.old], [200, 'mail', undefined]); assert.deepEqual(w.opened, [{ name: 'dana@example.test', phone: '972507777777' }]);
+    assert.deepEqual(asked, ['nothing.test', 'offline.test', 'example.test']); assert.deepEqual(m.sent.map((x) => x.to), ['dana@example.test'], 'the first letter went out');
+    assert.deepEqual(await (await fetch(`${url}/api/app/followers?wa=${encodeURIComponent(made.wa)}`)).json(), { box: true, list: [{ email: 'dana@example.test', name: 'dana' }] });
+    assert.ok(g.spaces.some((x) => x.displayName === 'dana@example.test')); assert.ok((await chats()).some((c) => c.wa === made.wa && c.name === 'dana@example.test' && c.group));
+    const twice = await j('app/new', { to: 'dana@example.test' }); assert.deepEqual([twice.wa, twice.old], [made.wa, true]); assert.equal(w.opened.length, 1); assert.equal(m.sent.length, 1);
+
+    assert.equal((await j('app/rename', { wa: made.wa, name: 'דנה כהן' })).status, 200); assert.deepEqual(w.named, [{ jid: made.wa, name: 'דנה כהן' }]); await s.bridge.idle(); await s.bridge.tick(); await s.bridge.idle();
+    assert.ok(g.spaces.some((x) => x.displayName === 'דנה כהן')); assert.ok(!g.spaces.some((x) => x.displayName === 'dana@example.test')); assert.ok((await chats()).some((c) => c.wa === made.wa && c.name === 'דנה כהן'));
+    assert.equal((await j('app/new', { to: 'dana@example.test' })).wa, made.wa, 'the address still leads to its group after the name changed');
+    assert.equal((await j('app/rename', { wa: p.wa, name: 'יוסי' })).status, 200); assert.equal(w.named.length, 1, 'a private chat has no name of its own in WhatsApp'); await s.bridge.idle(); await s.bridge.tick(); await s.bridge.idle(); assert.ok(g.spaces.some((x) => x.displayName === 'יוסי'));
+    w.nameFail = true; const no = await j('app/rename', { wa: made.wa, name: 'אחר' }); assert.equal(no.status, 400); assert.match(no.error, /מנהל את הקבוצה/); assert.ok((await chats()).some((c) => c.name === 'דנה כהן'));
+    assert.match((await j('app/rename', { wa: made.wa, name: ' ' })).error, /חסר שם/); assert.match((await j('app/rename', { wa: 'none@g.us', name: 'x' })).error, /לא נמצאה/);
+    assert.equal((await j('app/rename', { wa: 'mail:ron@offline.test', name: 'רון' })).status, 200); assert.ok((await chats()).some((c) => c.mail === 'ron@offline.test' && c.name === 'רון'));
+    assert.deepEqual(s.db.all("SELECT what, detail FROM log WHERE level='error'"), []);
+  } finally { await s.close(); await m.close?.(); rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test('the messages screen starts with what the space already holds: both sides, at their real times, earlier ones never counted as unread', async () => {

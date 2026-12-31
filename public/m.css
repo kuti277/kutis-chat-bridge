@@ -27,7 +27,7 @@ button,input,textarea{font:inherit;color:inherit}button{cursor:pointer}button:di
 .msg img,.msg video{display:block;max-width:100%;max-height:320px;border-radius:8px;margin:2px 0}.msg audio{display:block;width:260px;max-width:100%;margin:2px 0}.filelink{display:inline-block;margin:2px 0;color:#0b57d0}
 .meta{display:flex;gap:8px;align-items:center;justify-content:flex-end;color:var(--mute);font-size:11px;margin-top:2px}
 .re{background:#fff;border:1px solid var(--line);border-radius:10px;padding:0 6px;font-size:13px}
-.acts{display:flex;gap:2px;flex-wrap:wrap;align-self:flex-start;background:#fff;border:1px solid var(--line);border-radius:22px;padding:2px 6px}.acts.mine{align-self:flex-end}.acts button{background:none;border:0;min-width:40px;min-height:40px;font-size:19px;border-radius:20px}.acts .txt{font-size:14px;padding:0 10px;color:var(--navy);font-weight:600}
+.acts .row{display:flex;gap:2px;flex-wrap:wrap}.acts{display:flex;flex-direction:column;align-self:flex-start;background:#fff;border:1px solid var(--line);border-radius:22px;padding:2px 6px}.acts.mine{align-self:flex-end}.acts button{background:none;border:0;min-width:40px;min-height:40px;font-size:19px;border-radius:20px}.acts .txt{font-size:14px;padding:0 10px;color:var(--navy);font-weight:600}
 #write{background:#fff;border-top:1px solid var(--line);padding:6px 8px;padding-bottom:max(6px,env(safe-area-inset-bottom))}
 .line{display:flex;gap:4px;align-items:flex-end}#text{flex:1;resize:none;border:1px solid var(--line);border-radius:18px;padding:9px 14px;max-height:140px;min-width:0}
 .send{background:var(--navy);color:#fff;border:0;border-radius:18px;padding:0 16px;min-height:44px;font-weight:600}
@@ -38,3 +38,17 @@ button,input,textarea{font:inherit;color:inherit}button{cursor:pointer}button:di
 #back{display:none}
 @media(max-width:720px){#app{grid-template-columns:1fr}#app.list #room{display:none}#app.talk #side{display:none}#back{display:block;font-size:20px;border:0}.msg{max-width:86%}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+.acts .del,.send.del{color:#b3261e}.send.del{background:#fff;border:1px solid #b3261e}
+.msg{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+#picked audio{flex:1;min-width:0;height:40px}
+.login p{margin:0;font-size:14px;line-height:1.5}
+.in{display:grid;gap:10px}
+.check{display:flex;gap:8px;align-items:center}.check input{width:20px;height:20px;flex:none}
+.pick{display:grid;gap:6px;max-height:40vh;overflow:auto}
+.pick>button{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-height:44px;text-align:start}
+.pick>div{display:flex;gap:8px;align-items:center;font-size:14px}.pick>div span{flex:1;min-width:0;overflow-wrap:anywhere}
+.pick>div button{flex:none;background:#fff;border:1px solid var(--line);border-radius:14px;padding:4px 10px;min-height:36px;color:#b3261e}
+.icon,.send,.bar,.acts,.day,.find button{-webkit-user-select:none;user-select:none}
+.link{background:none;border:0;color:var(--navy);text-decoration:underline;min-height:44px;font-size:14px}
+#rename{border:0;min-width:40px;padding:0}
+.chat b,.chat div span{text-align:right}

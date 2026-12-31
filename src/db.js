@@ -12,6 +12,7 @@ export function openDb(file) {
     CREATE INDEX IF NOT EXISTS map_wa ON map(wa, wa_id);
     CREATE INDEX IF NOT EXISTS map_thread ON map(thread);
     CREATE TABLE IF NOT EXISTS sent(wa_id TEXT PRIMARY KEY, at INTEGER);
+    CREATE TABLE IF NOT EXISTS parts(first TEXT, wa_id TEXT, at INTEGER, PRIMARY KEY(first, wa_id)); -- the WhatsApp messages that one message from the messages screen became
     CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, dir TEXT, wa TEXT, key TEXT UNIQUE, payload TEXT, tries INTEGER DEFAULT 0, next_at INTEGER DEFAULT 0, at INTEGER, done INTEGER DEFAULT 0, error TEXT);
     CREATE INDEX IF NOT EXISTS jobs_open ON jobs(done, dir, wa, id);
     CREATE TABLE IF NOT EXISTS alias(id TEXT PRIMARY KEY, wa TEXT NOT NULL);
@@ -50,6 +51,7 @@ export function openDb(file) {
       const now = Date.now();
       run('DELETE FROM jobs WHERE done=1 AND at<?', now - 14 * DAY);
       run('DELETE FROM sent WHERE at<?', now - 14 * DAY);
+      run('DELETE FROM parts WHERE at<?', now - 14 * DAY);
       run('DELETE FROM map WHERE at<?', now - 90 * DAY);
       run('DELETE FROM rmap WHERE at<?', now - 90 * DAY);
       run('DELETE FROM log WHERE at<?', now - 30 * DAY);

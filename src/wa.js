@@ -186,6 +186,8 @@ export function createWa({ db, file, onMessage, onGroup = () => {}, onRename = (
     },
     /** Is this number already in the group? */
     async inGroup(jid, phone) { return ((await group(jid)).participants || []).some((p) => phoneOf(...[p.id, p.lid, p.phoneNumber].filter(Boolean)) === phone); },
+    /** Another name for a group. WhatsApp takes it only from someone who may change the group's details. */
+    async rename(jid, name) { if (state !== 'open') throw new Error('הוואטסאפ לא מחובר'); await sock.groupUpdateSubject(jid, name.slice(0, 100)); },
     async lookup(phone) { const [r] = await sock.onWhatsApp(phone); return r?.exists ? plainJid(r.jid) : null; },
     async logout() { const s = sock; if (s && state === 'open') await s.logout().catch(() => {}); await stop(); wipe(); db.set('wa_linked', false); for (const k of ['wa_since', 'wa_groups', 'wa_names', 'wa_desktop']) db.del(k); db.run('DELETE FROM past'); detail = ''; me = ''; },
     async send(jid, content, { id, quoted }) { if (state !== 'open') throw new Error('הוואטסאפ לא מחובר'); return sock.sendMessage(jid, content, { messageId: id, ...(quoted ? { quoted } : {}) }); },

@@ -508,6 +508,7 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       if (content.text === '') continue;
       if (mentions.length && (content.text ?? content.caption)) content.mentions = mentions;
       await deliver(id, content, mid(i), quoted); quoted = undefined;
+      if (p.app) db.run('INSERT OR IGNORE INTO parts VALUES(?,?,?)', mid(0), mid(i), now());
       if (grp) { const gid = waId(`gc|${grp}|${mid(i)}`), { mentions: _, ...same } = content; await deliver(grp, same, gid).then(() => remember(grp, gid, mid(i), true, [], content.text ?? content.caption ?? ''), (e) => db.log('error', 'קבוצה לטלפון שלי', e.message)); }
     }
     // the same words in Chat, under the writer's name; from there they reach whoever follows the chat by mail
@@ -654,6 +655,30 @@ export function createBridge({ db, wa, gc, settings, now = Date.now, pause = 900
       const l = link(id), words = String(text).trim(); if (!l) throw new Error('השיחה לא נמצאה'); if (!l.on_) throw new Error('השיחה כבויה. מדליקים אותה במסך הניהול'); if (!words && !files.length) throw new Error('אין מה לשלוח');
       const key = randomBytes(10).toString('hex'); enqueue('mail', id, `app|${key}`, { id: key, app: true, text: words, files, quote: String(quote || ''), at: now() }); run('mail', id);
       return waId(`mail|${key}|0`);
+    },
+    /** The owner corrects (text) or takes back (null) a message of his own, from the messages screen. WhatsApp gets it at once; Chat, the screen and whoever follows by mail get it in the chat's turn, like a correction that came from the phone. */
+    async change(id, target, text) {
+      const l = link(id), first = String(target), r = db.one('SELECT * FROM map WHERE wa=? AND wa_id=? ORDER BY chat_name', id, first), own = db.one('SELECT 1 FROM sent WHERE wa_id=?', first) || db.one('SELECT 1 FROM parts WHERE first=?', first);
+      if (!l || first.startsWith('zip-') || (r ? !r.from_me : !own)) throw new Error(r ? 'אפשר לשנות רק הודעה שלך' : 'ההודעה עוד בדרך לוואטסאפ. מנסים שוב בעוד רגע');
+      const inChat = !!r && Array.from({ length: 12 }, (_, i) => waId(`${r.chat_name}|${i}`)).includes(first); // written in Chat itself
+      const key = (x) => ({ remoteJid: id, id: x, fromMe: true }), mark = now(), toChat = (name, message) => { const mid = waId(`${name}|${mark}`); enqueue('wa2gc', id, `wa|${id}|${mid}`, { id: mid, fromMe: true, authors: [], author: '', at: mark, raw: { key: key(mid), message } }); };
+      if (text == null) {
+        const ids = [...new Set([...db.all('SELECT wa_id FROM parts WHERE first=? ORDER BY rowid', first).map((x) => x.wa_id), ...(inChat ? db.all('SELECT wa_id FROM map WHERE chat_name=? AND from_me=1', r.chat_name).map((x) => x.wa_id) : [first])])];
+        for (const x of ids) await deliver(id, { delete: key(x) }, waId(`del|${x}`));
+        hear?.(l, { revoke: first }); for (const x of ids) toChat(`del|${x}`, { protocolMessage: { type: 0, key: { id: x } } }); run('wa2gc', id); return;
+      }
+      const words = String(text).trim(); if (!words) throw new Error('אין מה לשמור'); if (inChat) throw new Error("הודעה שנכתבה בצ'אט עורכים בצ'אט");
+      const head = own && (l.is_group || settings().namesInPrivate) ? bold(settings().myName || wa.myName() || 'אני') : ''; // the bridge wrote the name above the words, the phone itself did not
+      await deliver(id, { text: [head, words].filter(Boolean).join('\n'), edit: key(first) }, waId(`edit|${first}|${mark}`));
+      hear?.(l, { edit: first, text: words }); toChat(`edit|${first}`, { protocolMessage: { type: 14, key: { id: first }, editedMessage: { conversation: words } } }); run('wa2gc', id);
+    },
+    /** Another name for a chat, from the messages screen: the WhatsApp group and the space in Chat get it too. A private chat has no name of its own in WhatsApp, so there only the space changes. */
+    async rename(id, name) {
+      const l = link(id), n = cleanName(name); if (!l) throw new Error('השיחה לא נמצאה'); if (!n) throw new Error('חסר שם'); if (n === l.name) return {};
+      if (l.is_group) { try { await wa.rename(id, n); } catch (e) { throw new Error(`וואטסאפ לא שינה את שם הקבוצה. רק מי שמנהל את הקבוצה יכול לשנות אותו (${e.message})`); } }
+      db.run('UPDATE links SET name=? WHERE wa=?', n, id);
+      if (l.space) { enqueue('wa2gc', id, `name|${id}|${now()}|${n}`, { rename: n }); run('wa2gc', id); }
+      return {};
     },
     /** A reaction from the messages screen, on a message of either side. An empty one takes it back. */
     async react(id, target, text) {

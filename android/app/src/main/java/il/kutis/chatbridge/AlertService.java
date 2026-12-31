@@ -1,5 +1,6 @@
 package il.kutis.chatbridge;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -11,6 +12,8 @@ import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
+import android.os.SystemClock;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -27,11 +30,14 @@ import java.nio.charset.StandardCharsets;
 /**
  * Shows a notification for a new message, also while the screen is closed and on a phone without Google's services.
  * It keeps one quiet connection to the bridge. The bridge says through it that something came, and then the app asks what.
+ * With the battery saver on it keeps no connection: it asks every few minutes, and the phone sleeps in between.
  */
 public class AlertService extends Service implements Runnable {
     static final int ID = 1;
     private static final String QUIET = "service", LOUD = "messages";
-    private volatile boolean on;
+    private static final long EVERY = 5 * 60_000;
+    private volatile boolean on, saving;
+    private PowerManager.WakeLock awake;
     private volatile HttpURLConnection open;
     private Thread thread;
     private String base, state = "";
@@ -54,10 +60,26 @@ public class AlertService extends Service implements Runnable {
         try {
             if (Build.VERSION.SDK_INT >= 34) startForeground(ID, status("מתחבר לגשר"), ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING); else startForeground(ID, status("מתחבר לגשר"));
         } catch (RuntimeException e) { stopSelf(); return; }
+        awake = ((PowerManager) getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "kutis:ask"); awake.setReferenceCounted(false);
         on = true; thread = new Thread(this, "alerts"); thread.start();
     }
 
-    @Override public int onStartCommand(Intent i, int flags, int id) { if (thread != null) thread.interrupt(); return START_STICKY; } // a new sign-in is tried at once
+    /** A new sign-in, a change of the battery switch, or the saver's clock: the bridge is asked at once. */
+    @Override public int onStartCommand(Intent i, int flags, int id) {
+        boolean want = getSharedPreferences("app", MODE_PRIVATE).getBoolean("saver", false);
+        if (want && awake != null) try { awake.acquire(40_000); } catch (RuntimeException e) { /* asks anyway, if the phone stays up */ } // the phone must not fall asleep in the middle of asking
+        HttpURLConnection c = open; if (want != saving && c != null) c.disconnect();
+        if (thread != null) thread.interrupt();
+        return START_STICKY;
+    }
+
+    /** Sets the phone's clock to wake the app for the next question, also while the phone rests. */
+    private void again() {
+        Intent i = new Intent(this, AlertService.class).setAction("ask"); int f = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent p = Build.VERSION.SDK_INT >= 26 ? PendingIntent.getForegroundService(this, 1, i, f) : PendingIntent.getService(this, 1, i, f);
+        try { ((AlarmManager) getSystemService(ALARM_SERVICE)).setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + EVERY, p); } catch (RuntimeException e) { /* the wait below ends by itself */ }
+    }
+    private void rest() { try { if (awake != null && awake.isHeld()) awake.release(); } catch (RuntimeException e) { /* already let go */ } }
 
     @Override public void onDestroy() { on = false; HttpURLConnection c = open; if (c != null) c.disconnect(); if (thread != null) thread.interrupt(); super.onDestroy(); }
 
@@ -121,17 +143,22 @@ public class AlertService extends Service implements Runnable {
     @Override public void run() {
         long wait = 3_000;
         while (on) {
-            String cookie = getSharedPreferences("app", MODE_PRIVATE).getString("cookie", "");
+            SharedPreferences p = getSharedPreferences("app", MODE_PRIVATE); String cookie = p.getString("cookie", ""); saving = p.getBoolean("saver", false);
             try {
-                if (!cookie.contains("kbridge=")) { say("כדי לקבל התראות פותחים את האפליקציה ונכנסים"); Thread.sleep(60_000); continue; }
-                fetch(cookie); wait = 3_000; listen(cookie);
+                if (!cookie.contains("kbridge=")) { say("כדי לקבל התראות פותחים את האפליקציה ונכנסים"); rest(); Thread.sleep(60_000); continue; }
+                fetch(cookie); wait = 3_000;
+                if (saving) { say("חיסכון בסוללה: בודקת הודעות כל 5 דקות"); again(); rest(); Thread.sleep(EVERY + 60_000); continue; }
+                listen(cookie);
             } catch (SignedOut e) {
-                getSharedPreferences("app", MODE_PRIVATE).edit().remove("cookie").apply();
+                p.edit().remove("cookie").apply();
             } catch (IOException e) {
-                if (on) say("אין חיבור לגשר, מנסה שוב");
+                if (on && saving == p.getBoolean("saver", false)) say("אין חיבור לגשר, מנסה שוב"); // a line cut by the battery switch is no fault
             } catch (InterruptedException e) { continue; }
-            try { Thread.sleep(wait); } catch (InterruptedException e) { /* asked to try now */ }
+            if (saving) again();
+            rest();
+            try { Thread.sleep(saving ? EVERY + 60_000 : wait); } catch (InterruptedException e) { /* asked to try now */ }
             wait = Math.min(wait * 2, 60_000);
         }
+        rest();
     }
 }

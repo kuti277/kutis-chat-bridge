@@ -16,6 +16,7 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.service.notification.StatusBarNotification;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
@@ -46,6 +47,10 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setMediaPlaybackRequiresUserGesture(false); s.setAllowFileAccess(false);
         s.setUserAgentString(s.getUserAgentString() + " KutisApp/" + BuildConfig.VERSION_NAME); // the screen sees that the app shows the notifications itself
         CookieManager.getInstance().setAcceptCookie(true);
+        web.addJavascriptInterface(new Object() { // the screen's battery switch: nothing else of the phone is open to the page
+            @JavascriptInterface public boolean saver() { return getSharedPreferences("app", MODE_PRIVATE).getBoolean("saver", false); }
+            @JavascriptInterface public void setSaver(boolean on) { getSharedPreferences("app", MODE_PRIVATE).edit().putBoolean("saver", on).apply(); AlertService.start(MainActivity.this); }
+        }, "KutisApp");
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
                 if (ours(r.getUrl())) return false;
@@ -141,7 +146,12 @@ public class MainActivity extends Activity {
     @Override protected void onPause() { shown = false; keepCookie(); super.onPause(); }
     @Override protected void onDestroy() { shown = false; if (picked != null) picked.onReceiveValue(null); web.destroy(); super.onDestroy(); }
     /** Back leaves an open chat for the list, and leaves the list for the phone. The screen is told directly: the browser inside skips pages that were opened without a touch. */
+    /** Back closes a small window of the screen first, then the open chat, then the app. */
     @Override public void onBackPressed() {
+        String u = web.getUrl();
+        if (u != null && u.startsWith(home)) web.evaluateJavascript("!!(window.kutisBack&&window.kutisBack())", r -> { if (!"true".equals(r)) back(); }); else back();
+    }
+    private void back() {
         String u = web.getUrl(); int h = u == null ? -1 : u.indexOf('#');
         if (u != null && u.startsWith(home) && h >= 0 && h < u.length() - 1) web.evaluateJavascript("history.replaceState(null,'','/m');window.dispatchEvent(new PopStateEvent('popstate'))", null);
         else if (u != null && !u.startsWith(home) && web.canGoBack()) web.goBack();

@@ -21,7 +21,7 @@ const short = (ms) => (ms ? (new Date(ms).toDateString() === new Date().toDateSt
 const sizeOf = (n) => (n > 1048576 ? `${(n / 1048576).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1024))}KB`);
 const EMOJI = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
-let chats = [], me = '', now = '', list = [], reply = null, picked = [], openFor = 0, loaded = false, signedOut = false, pushKey = '', belled = false, pinned = true; // pinned: the reader is at the newest message, so the screen stays there as pictures load
+let chats = [], me = '', now = '', list = [], reply = null, editing = null, heard = '', picked = [], openFor = 0, loaded = false, signedOut = false, pushKey = '', belled = false, pinned = true; // pinned: the reader is at the newest message, so the screen stays there as pictures load
 
 /** Words with links that can be pressed and *bold* shown as bold. */
 function rich(text) {
@@ -45,30 +45,46 @@ function media(m) {
 function toEnd() { if (pinned) { const f = $('#feed'); f.scrollTop = f.scrollHeight; } }
 function bubble(m, group) {
   const open = openFor === m.id;
-  const b = el('button', { type: 'button', className: `msg${m.mine ? ' mine' : ''}`, 'aria-expanded': String(open), onclick: (e) => { if (e.target.closest('a,video,audio')) return; openFor = open ? 0 : m.id; draw(false); } },
+  const b = el('button', { type: 'button', className: `msg${m.mine ? ' mine' : ''}`, 'aria-expanded': String(open), onclick: (e) => { if (e.target.closest('a,video,audio')) return; openFor = open ? 0 : m.id; draw(false); }, oncontextmenu: (e) => { if (e.target.closest('a,video,audio')) return; e.preventDefault(); if (!open) { openFor = m.id; draw(false); } } },
     !m.mine && group && m.author && el('div', { className: 'who' }, m.author),
     m.mine && m.author && m.author !== me && el('div', { className: 'who' }, m.author),
     m.quote && el('div', { className: 'q' }, m.quote.author ? `${m.quote.author}: ${m.quote.text}` : m.quote.text),
     media(m), m.text && el('div', { className: 'body', dir: 'auto' }, rich(m.text)),
     el('div', { className: 'meta' }, ...m.reacts.map((r) => el('span', { className: 're', title: r.name }, r.text)), m.edited && 'נערך', el('time', {}, hour(m.at))));
   if (!open) return [b];
+  const age = Date.now() - m.at, own = m.mine && !now.startsWith('mail:') && !String(m.key).includes('#'); // WhatsApp lets a message be corrected for a quarter of an hour and taken back for two days
   return [b, el('div', { className: `acts${m.mine ? ' mine' : ''}` },
-    el('button', { type: 'button', className: 'txt', onclick: () => { reply = m; openFor = 0; draw(false); showReply(); $('#text').focus(); } }, 'תגובה'),
-    ...(now.startsWith('mail:') ? [] : EMOJI).map((x) => el('button', { type: 'button', 'aria-label': `תגובה ${x}`, onclick: act(async () => { openFor = 0; draw(false); await api('app/react', { wa: now, key: m.key, text: x }); }) }, x)),
-    m.text && el('button', { type: 'button', className: 'txt', onclick: act(async () => { await navigator.clipboard.writeText(m.text); openFor = 0; draw(false); toast('הועתק'); }) }, 'העתקה'))];
+    el('div', { className: 'row' }, el('button', { type: 'button', className: 'txt', onclick: () => { reply = m; editing = null; openFor = 0; draw(false); showReply(); $('#text').focus(); } }, 'ציטוט'),
+    own && !m.file && age < 15 * 60_000 && el('button', { type: 'button', className: 'txt', onclick: () => { editing = m; reply = null; openFor = 0; draw(false); showReply(); $('#text').value = m.text; grow(); $('#text').focus(); } }, 'עריכה'),
+    own && age < 48 * 3_600_000 && el('button', { type: 'button', className: 'txt del', onclick: () => { openFor = 0; draw(false); const close = sheet('למחוק את ההודעה אצל כולם?', el('button', { type: 'button', className: 'send del', onclick: act(async () => { close(); await api('app/delete', { wa: now, key: m.key }); await load(); toast('ההודעה נמחקה'); }) }, 'מחיקה')); } }, 'מחיקה'),
+    m.text && el('button', { type: 'button', className: 'txt', onclick: act(async () => { await navigator.clipboard.writeText(m.text); openFor = 0; draw(false); toast('הועתק'); }) }, 'העתקה')),
+    el('div', { className: 'row' }, ...(now.startsWith('mail:') ? [] : EMOJI).map((x) => el('button', { type: 'button', 'aria-label': `תגובה ${x}`, onclick: act(async () => { openFor = 0; draw(false); await api('app/react', { wa: now, key: m.key, text: x }); }) }, x))))];
 }
-function showReply() { const r = $('#reply'); r.hidden = !reply; if (reply) r.firstElementChild.textContent = `בתגובה אל ${reply.mine ? 'עצמך' : reply.author || 'הודעה'}: ${reply.text || reply.file?.name || ''}`; }
-function showPicked() { const p = $('#picked'); p.hidden = !picked.length; p.replaceChildren(el('span', {}, picked.map((f) => f.name).join(', ')), el('button', { type: 'button', className: 'icon', 'aria-label': 'הסרת הקבצים', onclick: () => { picked = []; showPicked(); } }, '×')); }
+function showReply() { const r = $('#reply'); r.hidden = !reply && !editing; if (reply) r.firstElementChild.textContent = `בתגובה אל ${reply.mine ? 'עצמך' : reply.author || 'הודעה'}: ${reply.text || reply.file?.name || ''}`; if (editing) r.firstElementChild.textContent = `עריכת ההודעה: ${editing.text}`; $('#go').textContent = editing ? 'שמירה' : 'שליחה'; }
+/** What is about to be sent with the words: files, or a recording that can be heard first. */
+function showPicked() {
+  const p = $('#picked'), voice = picked.length === 1 && picked[0].voice; p.hidden = !picked.length; if (heard) { URL.revokeObjectURL(heard); heard = ''; }
+  p.replaceChildren(voice ? el('audio', { controls: true, src: (heard = URL.createObjectURL(picked[0])), 'aria-label': 'ההקלטה שלך' }) : el('span', {}, picked.map((f) => f.name).join(', ')), el('button', { type: 'button', className: 'icon', 'aria-label': voice ? 'מחיקת ההקלטה' : 'הסרת הקבצים', onclick: () => { picked = []; showPicked(); } }, voice ? '🗑' : '×'));
+}
+/** A small window over the screen. Returns what closes it. */
+function sheet(title, ...kids) {
+  const close = () => { document.removeEventListener('keydown', esc); veil.remove(); }, esc = (e) => { if (e.key === 'Escape') close(); };
+  const veil = el('div', { className: 'veil', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, onclick: (e) => { if (e.target === veil) close(); } }, el('div', { className: 'login' }, el('b', {}, title), ...kids, el('button', { type: 'button', className: 'icon', onclick: () => close() }, 'סגירה')));
+  document.addEventListener('keydown', esc); document.body.append(veil); return close;
+}
+window.kutisBack = () => { const v = [...document.querySelectorAll('.veil')].at(-1); v?.remove(); return !!v; }; // the phone app's Back key closes a small window first
+/** A form whose button waits, with other words on it, until the bridge answers. */
+const form = (label, waiting, fn, ...kids) => el('form', { className: 'in', onsubmit: act(async (e) => { e.preventDefault(); const b = e.target.querySelector('.send'); if (b.disabled) return; b.disabled = true; b.textContent = waiting; try { await fn(); } finally { b.disabled = false; b.textContent = label; } }) }, ...kids, el('button', { className: 'send' }, label));
 
 function drawChats() {
   const q = $('#find').value.trim(), shown = chats.filter((c) => c.name.includes(q) || (c.mail || '').includes(q.toLowerCase())), unread = chats.reduce((n, c) => n + c.unread, 0);
-  document.title = unread ? `(${unread}) הודעות הגשר` : 'הודעות הגשר'; navigator.setAppBadge?.(unread).catch(() => {});
+  document.title = unread ? `(${unread}) סנכרון צאט וואטסאפ` : 'סנכרון צאט וואטסאפ'; navigator.setAppBadge?.(unread).catch(() => {});
   $('#chats').replaceChildren(...(shown.length ? shown.map((c) => el('button', { type: 'button', role: 'listitem', className: `chat${c.wa === now ? ' on' : ''}`, onclick: () => go(c.wa) },
     el('div', {}, el('b', { dir: 'auto' }, c.mail ? `✉️ ${c.name}` : c.name), el('span', { dir: 'auto' }, c.last || (c.mail ? c.mail : c.group ? 'קבוצה' : 'שיחה'))), el('time', {}, short(c.at)), c.unread > 0 && el('span', { className: 'dot', 'aria-label': `${c.unread} שלא נקראו` }, String(c.unread)))) : [el('p', { className: 'empty' }, chats.length ? 'אין שיחה בשם הזה' : loaded ? 'עוד אין שיחות. הן מופיעות כאן כשעוברת בהן הודעה.' : 'טוען…')]));
 }
 function draw(stick = true) {
   const feed = $('#feed'), c = chats.find((x) => x.wa === now), atEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80, kids = [];
-  $('#title').textContent = c ? (c.mail ? `✉️ ${c.name}` : c.name) : ''; $('#text').placeholder = c?.mail ? 'מייל' : 'הודעה'; $('#text').setAttribute('aria-label', c?.mail ? `מייל אל ${c.mail}` : 'הודעה');
+  $('#title').textContent = c ? (c.mail ? `✉️ ${c.name}` : c.name) : ''; $('#mailers').hidden = !c || !!c.mail; $('#rename').hidden = !c; $('#text').placeholder = c?.mail ? 'מייל' : 'הודעה'; $('#text').setAttribute('aria-label', c?.mail ? `מייל אל ${c.mail}` : 'הודעה');
   if (list.length >= 60 && list.length % 60 === 0) kids.push(el('button', { type: 'button', className: 'more', onclick: act(older) }, 'הודעות קודמות'));
   let day = '';
   for (const m of list) { const d = dayOf(m.at); if (d !== day) { day = d; kids.push(el('div', { className: 'day' }, d)); } kids.push(...bubble(m, c?.group)); }
@@ -87,20 +103,48 @@ async function refresh() {
   drawChats(); if (!belled) { belled = true; bell().catch(() => {}); }
 }
 function go(wa, push = true) {
-  now = wa || ''; list = []; reply = null; picked = []; openFor = 0; showReply(); showPicked();
+  now = wa || ''; list = []; reply = null; if (editing) $('#text').value = ''; editing = null; picked = []; openFor = 0; showReply(); showPicked();
   $('#app').className = now ? 'talk' : 'list'; if (push && decodeURIComponent(location.hash.slice(1)) !== now) history[now ? 'pushState' : 'replaceState'](null, '', now ? `#${encodeURIComponent(now)}` : '/m');
   drawChats(); draw(); if (now) load(true).catch((e) => toast(e.message, true));
 }
 
-/** A new conversation by mail: an address and a subject, and then it is written like any chat. */
-function newMail() {
-  const to = el('input', { type: 'email', id: 'mailTo', dir: 'ltr', required: true, autocomplete: 'email', placeholder: 'name@example.com' }), sub = el('input', { id: 'mailSub', maxLength: 200, autocomplete: 'off' });
-  const close = () => { document.removeEventListener('keydown', esc); veil.remove(); }, esc = (e) => { if (e.key === 'Escape') close(); };
-  const veil = el('div', { className: 'veil', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'mailNew', onclick: (e) => { if (e.target === veil) close(); } },
-    el('form', { className: 'login', onsubmit: act(async (e) => { e.preventDefault(); const r = await api('app/mail', { to: to.value, subject: sub.value }); close(); await refresh(); go(r.wa); $('#text').focus(); }) },
-      el('b', { id: 'mailNew' }, 'מייל חדש'), el('label', { htmlFor: 'mailTo' }, 'אל (כתובת מייל)'), to, el('label', { htmlFor: 'mailSub' }, 'נושא'), sub,
-      el('button', { className: 'send' }, 'המשך לכתיבה'), el('button', { type: 'button', className: 'icon', onclick: close }, 'ביטול')));
-  document.addEventListener('keydown', esc); document.body.append(veil); to.focus();
+/** A new chat by what is typed: a phone number or a mail address. The bridge checks it, opens what fits, and says what it opened. */
+function newChat() {
+  const to = el('input', { id: 'nTo', dir: 'ltr', required: true, autocomplete: 'off', autocapitalize: 'none', inputMode: 'email', placeholder: '050-1234567 / name@example.com' });
+  const said = (r) => (r.old ? 'השיחה הזאת כבר קיימת' : r.kind === 'phone' ? "למספר יש וואטסאפ. נפתח צ'אט חדש" : r.kind === 'mail' ? 'נפתחה קבוצה בוואטסאפ, ונשלח מייל ראשון לכתובת' : 'נפתחה שיחת מייל. כדי שתיפתח גם קבוצה בוואטסאפ, שומרים בהגדרות של הגשר את "המספר הרגיל שלי"');
+  const close = sheet("צ'אט חדש", form('פתיחה', 'בודק ופותח…', async () => { const r = await api('app/new', { to: to.value }); await opened(r, close); toast(said(r)); }, el('label', { htmlFor: 'nTo' }, 'מספר טלפון או כתובת מייל'), to),
+    el('button', { type: 'button', className: 'link', onclick: act(async () => { close(); await newGroup(); }) }, 'חיבור קבוצת וואטסאפ קיימת')); to.focus();
+}
+async function opened(r, close) { close(); await refresh(); go(r.wa); }
+/** Another name for the open chat. The bridge gives it to the WhatsApp group and to the space in Chat too. */
+function rename() {
+  const c = chats.find((x) => x.wa === now); if (!c) return;
+  const name = el('input', { id: 'rName', maxLength: 80, required: true, autocomplete: 'off', value: c.name, dir: 'auto' });
+  const close = sheet('שם השיחה', form('שמירה', 'שומר…', async () => { await api('app/rename', { wa: c.wa, name: name.value }); close(); await refresh(); draw(false); toast(c.mail ? 'השם נשמר' : c.group ? "השם עודכן, גם בוואטסאפ וגם בצ'אט" : "השם עודכן, גם בצ'אט"); }, el('label', { htmlFor: 'rName' }, 'שם'), name)); name.focus();
+}
+/** Only inside the phone app: stay on the bridge's line all the time, or ask every few minutes and spare the battery. */
+function saver() {
+  const box = el('input', { type: 'checkbox', id: 'sv', checked: !!window.KutisApp.saver(), onchange: () => { window.KutisApp.setSaver(box.checked); toast(box.checked ? 'חיסכון בסוללה פועל' : 'חיסכון בסוללה כבוי'); } });
+  sheet('חיסכון בסוללה', el('label', { className: 'check' }, box, 'לבדוק הודעות חדשות רק פעם ב-5 דקות'),
+    el('p', {}, 'בלי החיסכון האפליקציה מחוברת לגשר כל הזמן, וההתראה מגיעה מיד. עם החיסכון היא בודקת רק פעם בכמה דקות, כך שהתראה יכולה להתעכב כמה דקות. כשהאפליקציה פתוחה על המסך ההודעות מגיעות מיד בכל מקרה.'));
+}
+/** A group the WhatsApp of the bridge is already in and is not connected yet, or a new one by its name. */
+async function newGroup() {
+  const { groups } = await api('app/groups'), name = el('input', { id: 'gName', maxLength: 100, required: true, autocomplete: 'off' });
+  const close = sheet('קבוצת וואטסאפ',
+    groups.length ? el('label', {}, 'קבוצות שעוד לא מחוברות') : null,
+    groups.length ? el('div', { className: 'pick' }, groups.map((g) => el('button', { type: 'button', dir: 'auto', onclick: act(async (e) => { const b = e.currentTarget; if (b.disabled) return; b.disabled = true; try { await opened(await api('app/open', { group: g.id }), close); } finally { b.disabled = false; } }) }, g.name))) : null,
+    form('פתיחת קבוצה חדשה', 'פותח…', async () => opened(await api('app/open', { newGroup: name.value }), close), el('label', { htmlFor: 'gName' }, 'קבוצה חדשה בשם'), name));
+}
+/** Who gets this chat by mail: a person with no WhatsApp and no Chat reads it there and writes to it by answering. */
+async function mailers() {
+  const wa = now, r = await api(`app/followers?wa=${encodeURIComponent(wa)}`);
+  if (!r.box) { sheet('צירוף מייל לשיחה', el('p', {}, 'קודם צריך להגדיר את תיבת המייל של הגשר. מגדירים אותה פעם אחת במסך הניהול של הגשר, בהגדרות.')); return; }
+  const name = el('input', { id: 'fName', maxLength: 60, required: true, autocomplete: 'off' }), mail = el('input', { type: 'email', id: 'fMail', dir: 'ltr', required: true, autocomplete: 'off', placeholder: 'name@example.com' }), hist = el('input', { type: 'checkbox', id: 'fHist' });
+  const close = sheet('מי מקבל את השיחה במייל',
+    r.list.length ? el('div', { className: 'pick' }, r.list.map((f) => el('div', {}, el('span', { dir: 'auto' }, `${f.name} · ${f.email}`), el('button', { type: 'button', 'aria-label': `הסרת ${f.name}`, onclick: act(async () => { await api('app/unfollow', { wa, email: f.email }); close(); toast('הוסר'); await mailers(); }) }, 'הסרה')))) : el('p', {}, 'עוד אף אחד. מי שמצורף מקבל כל הודעה של השיחה למייל, וכדי לכתוב לשיחה הוא משיב למייל.'),
+    form('צירוף', 'שולח מייל ראשון…', async () => { await api('app/follow', { wa, name: name.value, email: mail.value, history: hist.checked }); close(); toast('צורף, ונשלח אליו מייל ראשון'); },
+      el('label', { htmlFor: 'fName' }, 'שם'), name, el('label', { htmlFor: 'fMail' }, 'כתובת מייל'), mail, el('label', { className: 'check' }, hist, 'לשלוח לו גם את ההודעות הקודמות'))); name.focus();
 }
 /* The browser offers to put the screen on the home screen as an app; the button shows only then. */
 let offer = null;
@@ -116,6 +160,7 @@ async function send(files = picked, text = $('#text').value) {
   if (!now) return; if (!text.trim() && !files.length) return;
   const b = $('#go'); b.disabled = true;
   try {
+    if (editing && files === picked) { if (text.trim() !== editing.text) await api('app/edit', { wa: now, key: editing.key, text }); editing = null; $('#text').value = ''; grow(); showReply(); await load(); return; }
     const marks = []; for (const f of files) { if (f.size > 64 * 1048576) throw new Error(`${f.name}: גדול מ-64MB`); marks.push(await upload(f)); }
     await api('app/send', { wa: now, text, files: marks, quote: reply?.key || '' });
     if (files === picked) { $('#text').value = ''; grow(); picked = []; showPicked(); } reply = null; showReply();
@@ -134,9 +179,9 @@ async function record() {
   recorder.onstop = act(async () => {
     const type = recorder.mimeType || 'audio/webm'; recorder = null; mic.classList.remove('rec'); mic.textContent = '🎤'; mic.setAttribute('aria-label', 'הקלטה'); stream.getTracks().forEach((t) => t.stop());
     const blob = new Blob(parts, { type }); if (blob.size < 800 || wa !== now) return;
-    await send([new File([blob], `UserRecording.${type.includes('mp4') ? 'm4a' : 'webm'}`, { type: type.split(';')[0] })], '');
+    const f = new File([blob], `UserRecording.${type.includes('mp4') ? 'm4a' : 'webm'}`, { type: type.split(';')[0] }); f.voice = true; picked = [f]; showPicked(); // nothing leaves before it was heard
   });
-  recorder.start(); mic.classList.add('rec'); mic.textContent = '⏹'; mic.setAttribute('aria-label', 'סיום ההקלטה ושליחה');
+  recorder.start(); mic.classList.add('rec'); mic.textContent = '⏹'; mic.setAttribute('aria-label', 'סיום ההקלטה');
 }
 
 /* ---------- being told about a new message ---------- */
@@ -161,14 +206,17 @@ function login(setup) {
   if (setup) { location.href = '/'; return; }
   const p = el('input', { type: 'password', autocomplete: 'current-password', id: 'pw', 'aria-label': 'סיסמת הגשר' });
   document.body.replaceChildren(el('form', { className: 'login', onsubmit: async (e) => { e.preventDefault(); try { const r = await fetch('/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: p.value }) }); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'שגיאה'); location.reload(); } catch (x) { alert(x.message); } } },
-    el('b', {}, 'הודעות הגשר'), el('label', { htmlFor: 'pw' }, 'סיסמת הגשר'), p, el('button', { className: 'send' }, 'כניסה'), el('small', {}, 'קותיס מערכות תקשורת')));
+    el('b', {}, 'סנכרון צאט וואטסאפ'), el('label', { htmlFor: 'pw' }, 'סיסמת הגשר'), p, el('button', { className: 'send' }, 'כניסה'), el('small', {}, 'קותיס מערכות תקשורת')));
   document.body.style.display = 'grid'; p.focus();
   // a phone that opened the screen in its browser is offered the app, when the bridge has one
   if (/Android/i.test(navigator.userAgent) && !/ KutisApp\//.test(navigator.userAgent) && !matchMedia('(display-mode: standalone)').matches) fetch('/health').then((r) => r.json()).then((h) => { if (h.app) document.querySelector('form.login small').before(el('a', { href: '/app.apk', className: 'getapp' }, 'הורדת האפליקציה לאנדרואיד')); }).catch(() => {});
 }
 
 $('#find').oninput = drawChats;
-$('#newmail').onclick = newMail;
+$('#new').onclick = newChat;
+$('#rename').onclick = rename;
+if (window.KutisApp?.saver) { $('#saver').hidden = false; $('#saver').onclick = saver; }
+$('#mailers').onclick = act(mailers);
 $('#install').onclick = act(async () => { if (!offer) return; const o = offer; offer = null; $('#install').hidden = true; o.prompt(); await o.userChoice; });
 $('#feed').onscroll = () => { const f = $('#feed'); pinned = f.scrollHeight - f.scrollTop - f.clientHeight < 80; };
 $('#back').onclick = () => go('');
@@ -178,7 +226,7 @@ $('#text').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isCom
 $('#clip').onclick = () => $('#file').click();
 $('#file').onchange = () => { picked = [...$('#file').files].slice(0, 10); $('#file').value = ''; showPicked(); };
 $('#mic').onclick = act(record);
-$('#reply button').onclick = () => { reply = null; showReply(); };
+$('#reply button').onclick = () => { reply = null; if (editing) { editing = null; $('#text').value = ''; grow(); } showReply(); };
 window.onpopstate = () => go(decodeURIComponent(location.hash.slice(1)), false);
 navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.wa) go(e.data.wa); });
 // a chat that stood open while the screen was away counts as read once the screen is looked at again

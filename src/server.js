@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { resolveMx } from 'node:dns/promises';
 import { createServer as createSecure } from 'node:https';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
@@ -34,7 +35,7 @@ const DEFAULTS = { active: true, groups: true, privateChats: true, namesInPrivat
 const MAX_EXPORT = 2 * 1024 ** 3, MAX_LINES = 10_000;
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
 
-export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail, mailEvery = 20_000, appPort = null, mailFactory = createMail } = {}) {
+export async function startServer({ port = 4720, host = '127.0.0.1', data = join(HOME, 'data'), password = '', setup = false, tls = null, screen = createScreen(), waFactory = createWa, googleFetch, gmailFactory = createGmail, mailEvery = 20_000, appPort = null, mailFactory = createMail, mx = resolveMx } = {}) {
   const local = LOOPBACK.has(host);
   // a server installed without a password asks the first visitor to choose one; until then it does nothing else
   if (!local && !setup && password.length < 10) throw new Error('בהפעלה בשרת חובה להגדיר ADMIN_PASSWORD באורך 10 תווים לפחות');
@@ -159,6 +160,10 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
   const bad = async (fn) => { try { return await fn(); } catch (e) { throw e instanceof Fail ? e : new Fail(400, e.message); } };
 
   const chatRows = () => db.all('SELECT l.wa, l.name, l.is_group, l.on_, l.uri, l.last_at, l.space IS NOT NULL AS open, (SELECT COUNT(*) FROM jobs j WHERE j.wa=l.wa AND j.done=0) waiting FROM links l ORDER BY l.last_at DESC LIMIT 500').map((c) => ({ ...c, uri: /^https:\/\//.test(c.uri || '') ? c.uri : '' }));
+  /** Does this name take mail at all? Only a clear "no" from the name service counts, so a network fault never turns a real address away. */
+  const hasBox = async (domain) => { try { return (await mx(domain)).some((r) => r.exchange && r.exchange !== '.'); } catch (e) { return !['ENOTFOUND', 'ENODATA'].includes(e.code); } };
+  /** A message of the owner in the messages screen that WhatsApp can still change. */
+  const own = (b) => { const m = db.one('SELECT wa, wa_id, at, mine, mime FROM msgs WHERE wa=? AND wa_id=?', String(b.wa), String(b.key)); if (!m || !m.mine || m.wa.startsWith('mail:') || m.wa_id.includes('#')) throw new Error('אפשר לשנות רק הודעה שלך'); if (!wa.ready()) throw new Error('הוואטסאפ של הגשר לא מחובר כרגע'); return m; };
   const api = {
     'GET state': () => ({
       wa: wa.status(), google: { ...gc.status(), mode: mode(), browser: window(), screen: !local }, settings, mail: mail.status(), phones: app.phones(), problem: bridge.problem(), password: !!password || setup, local, version: VERSION, phoneApp: phoneApp(),
@@ -212,6 +217,32 @@ export async function startServer({ port = 4720, host = '127.0.0.1', data = join
       return { key };
     }),
     'POST app/react': (b) => bad(async () => { if (String(b.wa).startsWith('mail:')) throw new Error("במייל אין תגובות באימוג'י"); if (!wa.ready()) throw new Error('הוואטסאפ של הגשר לא מחובר כרגע'); await bridge.react(String(b.wa), String(b.key), String(b.text || '').slice(0, 16)); return {}; }),
+    'POST app/edit': (b) => bad(async () => { const m = own(b); if (m.mime) throw new Error('אפשר לערוך רק הודעת טקסט'); if (Date.now() - m.at > 15 * 60_000) throw new Error('וואטסאפ מאפשר לערוך רק ברבע השעה הראשונה'); await bridge.change(m.wa, m.wa_id, String(b.text || '').slice(0, 20_000)); return {}; }),
+    'POST app/delete': (b) => bad(async () => { const m = own(b); if (Date.now() - m.at > 48 * 3_600_000) throw new Error('וואטסאפ מאפשר למחוק אצל כולם רק ביומיים הראשונים'); await bridge.change(m.wa, m.wa_id, null); return {}; }),
+    // a new chat by what was typed. A number: its WhatsApp is looked up, and the chat opens under the number. An address: a WhatsApp group under the address, and the address gets the group by mail
+    'POST app/new': (b) => bad(async () => {
+      const to = String(b.to || '').trim(); if (!gc.ready() || !wa.ready()) throw new Error('קודם צריך לחבר גם וואטסאפ וגם גוגל');
+      if (to.includes('@')) {
+        const email = to.toLowerCase(); if (!validAddress(email)) throw new Error('כתובת המייל לא תקינה'); if (!mail.configured()) throw new Error(NO_BOX); if (email === mail.status().user) throw new Error('זו הכתובת של הגשר עצמו');
+        const had = db.one('SELECT l.wa FROM links l JOIN mailers m ON m.wa=l.wa WHERE m.email=? AND l.made=1 AND (SELECT COUNT(*) FROM mailers x WHERE x.wa=l.wa)=1 ORDER BY m.at LIMIT 1', email); if (had) return { wa: had.wa, kind: 'mail', old: true };
+        if (!await hasBox(email.split('@')[1])) throw new Error('לכתובת הזאת אין תיבת מייל. כדאי לבדוק מה שכתוב אחרי ה-@');
+        if (!settings.relayPhone) return { wa: app.mailStart(email, '', ''), kind: 'letters' }; // WhatsApp opens no group without a second member
+        const name = cleanName(email), l = db.one('SELECT * FROM links WHERE name=? AND is_group=1 AND made=1', name) || await bridge.createGroup(name);
+        if (!db.one('SELECT 1 FROM mailers WHERE wa=? AND email=?', l.wa, email)) await bridge.mailAdd(l.wa, email, cleanName(email.split('@')[0]) || email, false);
+        return { wa: l.wa, kind: 'mail' };
+      }
+      const d = phoneOf(to); if (!d) throw new Error('צריך לכתוב מספר טלפון או כתובת מייל');
+      const jid = await wa.lookup(d); if (!jid) throw new Error('למספר הזה אין וואטסאפ');
+      const had = db.one('SELECT name, space FROM links WHERE wa=?', jid), l = await bridge.open(jid, had?.name || `+${d}`, false); return { wa: l.wa, kind: 'phone', old: !!had?.space };
+    }),
+    'POST app/rename': (b) => bad(async () => { const id = String(b.wa), n = cleanName(b.name); if (!n) throw new Error('חסר שם'); if (id.startsWith('mail:')) { db.run('UPDATE mailbox SET name=? WHERE addr=?', n, id.slice(5)); return {}; } if (!wa.ready()) throw new Error('הוואטסאפ של הגשר לא מחובר כרגע'); return bridge.rename(id, n); }),
+    // a new chat from the messages screen: a number, or a WhatsApp group that has no space yet
+    'GET app/groups': () => bad(async () => { if (!wa.ready()) throw new Error('הוואטסאפ של הגשר לא מחובר כרגע'); const have = new Set(db.all('SELECT wa FROM links WHERE space IS NOT NULL UNION SELECT grp FROM relay').map((r) => r.wa)); return { groups: (await wa.groups()).filter((g) => !have.has(g.id)).map((g) => ({ id: g.id, name: g.name })).slice(0, 300) }; }),
+    'POST app/open': (b) => bad(async () => { const l = await api['POST chats/open'](b.newGroup != null ? { newGroup: b.newGroup } : { phone: b.phone, name: b.name, group: b.group }); return { wa: l.wa }; }),
+    // who follows a chat by mail, for a person without Chat and without WhatsApp
+    'GET app/followers': (q) => ({ box: mail.configured(), list: db.all('SELECT email, name FROM mailers WHERE wa=? ORDER BY at, email', String(q.wa || '')) }),
+    'POST app/follow': (b) => bad(() => bridge.mailAdd(String(b.wa), b.email, b.name, !!b.history)),
+    'POST app/unfollow': (b) => { bridge.mailRemove(String(b.wa), String(b.email)); return {}; },
     'POST app/push': (b) => bad(() => { app.subscribe(b); return { phones: app.phones() }; }),
     'GET app/alerts': (q) => app.alerts(q.after),
     'POST app/push/remove': (b) => { app.unsubscribe(b.endpoint); return {}; },
